@@ -58,13 +58,12 @@ out;
         logger.warning(f"Failed to verify TSX connection. Response: {response}")
         return False
 
-    def capture_image(self, exposure_time: float) -> Optional[str]:
-        """Commands TSX to take an image and returns the saved file path."""
+    def capture_image(self) -> Optional[str]:
+        """Commands TSX to take an image using current TSX GUI settings and returns the saved file path."""
         script = f'''
 var cam = new ccdsoftCamera();
 cam.Asynchronous = 0;
 cam.AutoSaveOn = 1;
-cam.ExposureTime = {exposure_time};
 try {{
     cam.TakeImage();
     var out = JSON.stringify({{"success": true, "path": cam.LastImageFileName}});

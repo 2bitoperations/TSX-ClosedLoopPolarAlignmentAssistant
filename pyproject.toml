@@ -1,0 +1,11 @@
+[project]
+name = "tsx-closedlooppolaralignmentassistant"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = "==3.11.*"
+dependencies = [
+    "PyQt6~=6.6.0",
+    "PyQt6-Qt6~=6.6.0",
+    "pyqtgraph~=0.13.3"
+]

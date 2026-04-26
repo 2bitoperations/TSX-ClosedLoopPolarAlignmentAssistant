@@ -63,8 +63,8 @@ class AlignmentController(QThread):
         for attempt in range(attempt_limit):
             if not self.running: return None
             
-            # Exposure time could be configurable, defaulting to 2s
-            fits_path = self.tsx.capture_image(exposure_time=2.0)
+            # We use the current TSX GUI settings for exposure time, binning, etc.
+            fits_path = self.tsx.capture_image()
             if not fits_path:
                 logger.warning(f"Capture failed (Attempt {attempt+1}/{attempt_limit})")
                 time.sleep(1)
