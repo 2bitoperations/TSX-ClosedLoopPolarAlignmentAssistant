@@ -94,12 +94,56 @@ out;
         logger.error(f"Failed to parse capture response: {response}")
         return None
 
+    def set_subframe(self, x: int, y: int, width: int, height: int) -> bool:
+        """Sets a subframe for subsequent captures."""
+        script = f'''
+var cam = new ccdsoftCamera();
+try {{
+    cam.Subframe = 1;
+    cam.SubframeLeft = {x};
+    cam.SubframeTop = {y};
+    cam.SubframeRight = {x + width};
+    cam.SubframeBottom = {y + height};
+    var out = JSON.stringify({{"success": true}});
+}} catch (e) {{
+    var out = JSON.stringify({{"success": false, "error": e.message}});
+}}
+out;
+'''
+        response = self._send_script(script)
+        if not response:
+            return False
+        if '"success": true' in response:
+            return True
+        logger.error(f"Failed to set subframe: {response}")
+        return False
+
+    def clear_subframe(self) -> bool:
+        """Clears any active subframe for full frame captures."""
+        script = '''
+var cam = new ccdsoftCamera();
+try {
+    cam.Subframe = 0;
+    var out = JSON.stringify({"success": true});
+} catch (e) {
+    var out = JSON.stringify({"success": false, "error": e.message});
+}
+out;
+'''
+        response = self._send_script(script)
+        if not response:
+            return False
+        if '"success": true' in response:
+            return True
+        logger.error(f"Failed to clear subframe: {response}")
+        return False
+
     def plate_solve(self, fits_path: str) -> Optional[Dict[str, Any]]:
         """Commands TSX to plate solve a given FITS image and returns RA, Dec, Scale."""
-        # Note: double braces {{ and }} are for f-string escaping
+        fits_path_escaped = fits_path.replace('"', '\\"')
         script = f'''
 var il = new ImageLink();
-il.pathToFITS = "{fits_path.replace('"', '\\"')}";
+il.pathToFITS = "{fits_path_escaped}";
 il.unknownScale = 1;
 try {{
     il.Execute();

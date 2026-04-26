@@ -28,6 +28,9 @@ class AlignmentController(QThread):
 
     def run(self):
         self.running = True
+        logger.info("Ensuring full frame capture for Polar Alignment...")
+        self.tsx.clear_subframe()
+        
         logger.info("Starting Rotational Calibration (Phase 1)...")
         self.instruction_signal.emit("Phase 1: Rotational Calibration...", False)
         

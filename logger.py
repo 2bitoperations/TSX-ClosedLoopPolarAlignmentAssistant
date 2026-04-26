@@ -13,8 +13,7 @@ class MillisecondFormatter(logging.Formatter):
 
     def format(self, record):
         record.message = record.getMessage()
-        if self.usesTime():
-            record.asctime = self.formatTime(record, self.datefmt)
+        record.asctime = self.formatTime(record, self.datefmt)
         # The exact format string we want: "[12:34:56.789] Message"
         s = f"{record.asctime} {record.message}"
         if record.exc_info:

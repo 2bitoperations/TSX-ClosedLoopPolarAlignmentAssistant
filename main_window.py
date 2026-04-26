@@ -1,12 +1,17 @@
 from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
-                               QSplitter, QPlainTextEdit, QLabel, QPushButton, QFrame)
+                               QSplitter, QPlainTextEdit, QLabel, QPushButton, QFrame,
+                               QTabWidget, QComboBox)
 from PyQt6.QtCore import Qt, pyqtSignal, QObject
 from PyQt6.QtGui import QFont, QTextCursor
 import pyqtgraph as pg
 import logging
+import numpy as np
+import cv2
 from alignment_controller import AlignmentController
 from math_engine import MathEngine
 from calibration_wizard import CalibrationWizard
+from focus_engine import FocusEngine
+from focus_controller import FocusController
 
 class QTextEditLogger(logging.Handler, QObject):
     appendPlainText = pyqtSignal(str)
@@ -29,7 +34,9 @@ class MainWindow(QMainWindow):
         self.resize(1200, 800)
         
         self.controller = None
+        self.focus_controller = None
         self.math_engine = MathEngine()
+        self.focus_engine = FocusEngine()
         
         self.init_ui()
         self.setup_logging()
@@ -39,7 +46,17 @@ class MainWindow(QMainWindow):
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setContentsMargins(5, 5, 5, 5)
+        
+        self.tabs = QTabWidget()
+        main_layout.addWidget(self.tabs)
+        
+        self.init_pa_tab()
+        self.init_focus_tab()
+        
+    def init_pa_tab(self):
+        self.pa_tab = QWidget()
+        pa_layout = QVBoxLayout(self.pa_tab)
         
         # Toolbar / Controls at the top
         control_layout = QHBoxLayout()
@@ -59,11 +76,11 @@ class MainWindow(QMainWindow):
         control_layout.addWidget(self.wizard_btn)
         control_layout.addWidget(self.reset_btn)
         
-        main_layout.addLayout(control_layout)
+        pa_layout.addLayout(control_layout)
         
         # Splitter for Log (Left) and Content (Right)
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        main_layout.addWidget(splitter, 1)
+        pa_layout.addWidget(splitter, 1)
         
         # Left Pane: Log
         self.log_widget = QPlainTextEdit()
@@ -81,7 +98,6 @@ class MainWindow(QMainWindow):
         self.plot_widget.setLabel('left', 'Altitude Error', units='arcmin')
         self.plot_widget.setLabel('bottom', 'Azimuth Error', units='arcmin')
         self.plot_widget.showGrid(x=True, y=True)
-        # Assuming we want a scatter plot or a line showing convergence
         self.error_plot = self.plot_widget.plot(pen=None, symbol='o', symbolSize=8, symbolBrush='b')
         right_layout.addWidget(self.plot_widget, 3) # 3:1 ratio with instructions
         
@@ -101,9 +117,72 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(instruction_frame, 1)
         
         splitter.addWidget(right_pane)
-        
-        # Set initial splitter sizes (30% log, 70% content)
         splitter.setSizes([360, 840])
+        
+        self.tabs.addTab(self.pa_tab, "Polar Alignment")
+
+    def init_focus_tab(self):
+        self.focus_tab = QWidget()
+        focus_layout = QVBoxLayout(self.focus_tab)
+        
+        # Toolbar
+        control_layout = QHBoxLayout()
+        self.focus_start_btn = QPushButton("Start Focus Loop")
+        self.focus_start_btn.clicked.connect(self.start_focus)
+        self.focus_stop_btn = QPushButton("Stop")
+        self.focus_stop_btn.clicked.connect(self.stop_focus)
+        self.focus_stop_btn.setEnabled(False)
+        
+        self.focus_mode_combo = QComboBox()
+        self.focus_mode_combo.addItems(["FWHM", "Bahtinov", "Tri-Bahtinov"])
+        
+        control_layout.addWidget(self.focus_start_btn)
+        control_layout.addWidget(self.focus_stop_btn)
+        control_layout.addWidget(QLabel("Mode:"))
+        control_layout.addWidget(self.focus_mode_combo)
+        control_layout.addStretch()
+        
+        focus_layout.addLayout(control_layout)
+        
+        # Main Splitter
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        focus_layout.addWidget(splitter, 1)
+        
+        # Left Pane: Image Preview with Overlays
+        self.focus_img_view = pg.ImageView()
+        self.focus_img_view.ui.histogram.hide()
+        self.focus_img_view.ui.roiBtn.hide()
+        self.focus_img_view.ui.menuBtn.hide()
+        splitter.addWidget(self.focus_img_view)
+        
+        # Right Pane: Dual Graphs + Log
+        right_pane = QSplitter(Qt.Orientation.Vertical)
+        
+        # Total Error Plot
+        self.focus_total_plot = pg.PlotWidget(title="Total Focus Error")
+        self.focus_total_plot.showGrid(x=True, y=True)
+        self.focus_total_line = self.focus_total_plot.plot(pen='y', name="Total Error")
+        right_pane.addWidget(self.focus_total_plot)
+        
+        # Individual Spike Error Plot
+        self.focus_spike_plot = pg.PlotWidget(title="Spike Errors (Tri-Bahtinov)")
+        self.focus_spike_plot.showGrid(x=True, y=True)
+        self.focus_spike_plot.addLegend()
+        self.focus_spike_line1 = self.focus_spike_plot.plot(pen='r', name="Spike 1")
+        self.focus_spike_line2 = self.focus_spike_plot.plot(pen='g', name="Spike 2")
+        self.focus_spike_line3 = self.focus_spike_plot.plot(pen='b', name="Spike 3")
+        right_pane.addWidget(self.focus_spike_plot)
+        
+        # Focus Log
+        self.focus_log_widget = QPlainTextEdit()
+        self.focus_log_widget.setReadOnly(True)
+        self.focus_log_widget.setFont(QFont("Courier", 10))
+        right_pane.addWidget(self.focus_log_widget)
+        
+        splitter.addWidget(right_pane)
+        splitter.setSizes([600, 600])
+        
+        self.tabs.addTab(self.focus_tab, "Focusing Tools")
 
     def setup_logging(self):
         # Route standard logger to the UI text edit
@@ -115,11 +194,19 @@ class MainWindow(QMainWindow):
         logging.getLogger().addHandler(self.log_handler)
         
     def append_log(self, msg):
+        # We can append to both logs or determine based on active tab
+        # For simplicity, mirror to both
         self.log_widget.appendPlainText(msg)
+        self.focus_log_widget.appendPlainText(msg)
+        
         # Scroll to bottom
         cursor = self.log_widget.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.log_widget.setTextCursor(cursor)
+        
+        cursor_f = self.focus_log_widget.textCursor()
+        cursor_f.movePosition(QTextCursor.MoveOperation.End)
+        self.focus_log_widget.setTextCursor(cursor_f)
 
     def update_instruction(self, text: str, is_error: bool = False):
         self.instruction_label.setText(text)
@@ -182,3 +269,101 @@ class MainWindow(QMainWindow):
     def reset_calibration(self):
         self.config_manager.reset_mount_calibration()
         logging.getLogger(__name__).info("Mount calibration reset successfully.")
+
+    # --- FOCUS LOGIC ---
+    def start_focus(self):
+        if self.focus_controller and self.focus_controller.isRunning():
+            return
+            
+        self.focus_start_btn.setEnabled(False)
+        self.focus_stop_btn.setEnabled(True)
+        self.focus_mode_combo.setEnabled(False)
+        
+        # Clear graphs
+        self.focus_t_x = []
+        self.focus_t_y = []
+        self.focus_s1_y = []
+        self.focus_s2_y = []
+        self.focus_s3_y = []
+        
+        self.focus_total_line.setData([], [])
+        self.focus_spike_line1.setData([], [])
+        self.focus_spike_line2.setData([], [])
+        self.focus_spike_line3.setData([], [])
+        
+        mode = self.focus_mode_combo.currentText()
+        self.focus_controller = FocusController(self.tsx_client, self.focus_engine, mode)
+        self.focus_controller.log_signal.connect(lambda msg: self.focus_log_widget.appendPlainText(f"[FOCUS] {msg}"))
+        self.focus_controller.image_update_signal.connect(self.update_focus_image)
+        self.focus_controller.metrics_update_signal.connect(self.update_focus_metrics)
+        self.focus_controller.finished_signal.connect(self.on_focus_finished)
+        
+        self.focus_controller.start()
+
+    def stop_focus(self):
+        if self.focus_controller and self.focus_controller.isRunning():
+            self.focus_controller.stop()
+
+    def on_focus_finished(self):
+        self.focus_start_btn.setEnabled(True)
+        self.focus_stop_btn.setEnabled(False)
+        self.focus_mode_combo.setEnabled(True)
+        self.focus_log_widget.appendPlainText("[FOCUS] Loop stopped.")
+
+    def update_focus_image(self, img_data: np.ndarray, overlays: list):
+        # Normalize to 8-bit for drawing
+        img_min = np.min(img_data)
+        img_max = np.max(img_data)
+        if img_max > img_min:
+            norm = (img_data - img_min) / (img_max - img_min) * 255.0
+        else:
+            norm = np.zeros_like(img_data)
+            
+        norm = norm.astype(np.uint8)
+        
+        # Convert to BGR for color overlays
+        rgb_img = cv2.cvtColor(norm, cv2.COLOR_GRAY2BGR)
+        
+        color_map = {'r': (255, 0, 0), 'g': (0, 255, 0), 'b': (0, 0, 255), 'y': (255, 255, 0)}
+        
+        for ov in overlays:
+            if isinstance(ov, tuple) and len(ov) == 3:
+                # Circle (x, y, r)
+                cx, cy, r = ov
+                cv2.circle(rgb_img, (int(cx), int(cy)), int(max(1, r)), (0, 255, 0), 2)
+            elif isinstance(ov, dict) and 'x1' in ov:
+                # Line
+                c = color_map.get(ov.get('color', 'r'), (255, 0, 0))
+                cv2.line(rgb_img, (int(ov['x1']), int(ov['y1'])), (int(ov['x2']), int(ov['y2'])), c, 2)
+                
+        # pyqtgraph expects (x, y, color) so we transpose the image (h,w,c) -> (w,h,c)
+        pg_img = np.transpose(rgb_img, (1, 0, 2))
+        self.focus_img_view.setImage(pg_img, autoRange=False, autoLevels=False)
+
+    def update_focus_metrics(self, total_err: float, spike_errs: list):
+        # Rolling window logic
+        max_pts = 100
+        self.focus_t_x.append(len(self.focus_t_x))
+        self.focus_t_y.append(total_err)
+        
+        if spike_errs and len(spike_errs) >= 3:
+            self.focus_s1_y.append(spike_errs[0])
+            self.focus_s2_y.append(spike_errs[1])
+            self.focus_s3_y.append(spike_errs[2])
+            
+        if len(self.focus_t_x) > max_pts:
+            self.focus_t_x = self.focus_t_x[-max_pts:]
+            self.focus_t_y = self.focus_t_y[-max_pts:]
+            if self.focus_s1_y:
+                self.focus_s1_y = self.focus_s1_y[-max_pts:]
+                self.focus_s2_y = self.focus_s2_y[-max_pts:]
+                self.focus_s3_y = self.focus_s3_y[-max_pts:]
+                
+        # Set data. X axis can just be an index for the rolling window.
+        x_data = np.arange(len(self.focus_t_x))
+        self.focus_total_line.setData(x_data, self.focus_t_y)
+        
+        if self.focus_s1_y:
+            self.focus_spike_line1.setData(x_data, self.focus_s1_y)
+            self.focus_spike_line2.setData(x_data, self.focus_s2_y)
+            self.focus_spike_line3.setData(x_data, self.focus_s3_y)

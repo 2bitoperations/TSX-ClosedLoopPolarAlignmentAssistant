@@ -15,8 +15,8 @@ class CalibrationWorker(QThread):
         self.tsx = tsx_client
         
     def run(self):
-        # Just do a capture and solve
-        path = self.tsx.capture_image(2.0)
+        # Just do a capture and solve honoring TSX settings
+        path = self.tsx.capture_image()
         if not path:
             self.error_signal.emit("Image capture failed.")
             return

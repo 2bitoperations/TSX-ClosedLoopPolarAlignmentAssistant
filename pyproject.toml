@@ -7,5 +7,9 @@ requires-python = "==3.11.*"
 dependencies = [
     "PyQt6~=6.6.0",
     "PyQt6-Qt6~=6.6.0",
-    "pyqtgraph~=0.13.3"
+    "pyqtgraph~=0.13.3",
+    "astropy>=6.0.0",
+    "opencv-python>=4.8.0",
+    "numba>=0.58.0",
+    "pytest>=9.0.3",
 ]
