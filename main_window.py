@@ -1,6 +1,6 @@
 from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                                QSplitter, QPlainTextEdit, QLabel, QPushButton, QFrame,
-                               QTabWidget, QComboBox)
+                               QTabWidget, QComboBox, QDoubleSpinBox)
 from PyQt6.QtCore import Qt, pyqtSignal, QObject
 from PyQt6.QtGui import QFont, QTextCursor
 import pyqtgraph as pg
@@ -72,6 +72,24 @@ class MainWindow(QMainWindow):
         
         control_layout.addWidget(self.start_btn)
         control_layout.addWidget(self.stop_btn)
+        self.scale_label = QLabel("Image Scale (arcsec/px):")
+        self.scale_spinbox = QDoubleSpinBox()
+        self.scale_spinbox.setDecimals(2)
+        self.scale_spinbox.setRange(0.00, 50.0)
+        self.scale_spinbox.setSingleStep(0.1)
+        self.scale_spinbox.setToolTip("Set to 0.0 to attempt blind solve")
+        
+        saved_scale = self.config_manager.get("image_scale", None)
+        if saved_scale is not None:
+            self.scale_spinbox.setValue(float(saved_scale))
+        else:
+            self.scale_spinbox.setValue(0.0)
+            
+        self.scale_spinbox.valueChanged.connect(lambda v: self.config_manager.set("image_scale", v if v > 0.0 else None))
+        
+        control_layout.addSpacing(20)
+        control_layout.addWidget(self.scale_label)
+        control_layout.addWidget(self.scale_spinbox)
         control_layout.addStretch()
         control_layout.addWidget(self.wizard_btn)
         control_layout.addWidget(self.reset_btn)
@@ -99,6 +117,7 @@ class MainWindow(QMainWindow):
         self.plot_widget.setLabel('bottom', 'Azimuth Error', units='arcmin')
         self.plot_widget.showGrid(x=True, y=True)
         self.error_plot = self.plot_widget.plot(pen=None, symbol='o', symbolSize=8, symbolBrush='b')
+        self.latest_point_plot = self.plot_widget.plot(pen=None, symbol='star', symbolSize=16, symbolBrush='g')
         right_layout.addWidget(self.plot_widget, 3) # 3:1 ratio with instructions
         
         # Bottom-Right: Big Clear Instructions
@@ -114,6 +133,13 @@ class MainWindow(QMainWindow):
         self.instruction_label.setWordWrap(True)
         
         instruction_layout.addWidget(self.instruction_label)
+
+        self.status_label = QLabel("")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_label.setFont(QFont("Arial", 14))
+        self.status_label.setStyleSheet("color: #aaaaaa;")
+        instruction_layout.addWidget(self.status_label)
+        
         right_layout.addWidget(instruction_frame, 1)
         
         splitter.addWidget(right_pane)
@@ -215,6 +241,13 @@ class MainWindow(QMainWindow):
         else:
             self.instruction_label.setStyleSheet("color: #4CAF50;") # Green text
 
+    def update_status(self, text: str, is_error: bool):
+        self.status_label.setText(text)
+        if is_error:
+            self.status_label.setStyleSheet("color: #F44336;")
+        else:
+            self.status_label.setStyleSheet("color: #aaaaaa;")
+
     def update_graph(self, err_x: float, err_y: float):
         # We need to maintain a rolling window of max N points
         # For pyqtgraph, we just append to the arrays and re-set data
@@ -231,7 +264,12 @@ class MainWindow(QMainWindow):
             self.graph_x_data = self.graph_x_data[-max_points:]
             self.graph_y_data = self.graph_y_data[-max_points:]
             
-        self.error_plot.setData(self.graph_x_data, self.graph_y_data)
+        if len(self.graph_x_data) > 1:
+            self.error_plot.setData(self.graph_x_data[:-1], self.graph_y_data[:-1])
+        else:
+            self.error_plot.setData([], [])
+            
+        self.latest_point_plot.setData([self.graph_x_data[-1]], [self.graph_y_data[-1]])
 
     def start_alignment(self):
         if self.controller and self.controller.isRunning():
@@ -245,9 +283,11 @@ class MainWindow(QMainWindow):
         self.graph_x_data = []
         self.graph_y_data = []
         self.error_plot.setData([], [])
+        self.latest_point_plot.setData([], [])
         
         self.controller = AlignmentController(self.tsx_client, self.config_manager, self.math_engine)
         self.controller.instruction_signal.connect(self.update_instruction)
+        self.controller.status_signal.connect(self.update_status)
         self.controller.graph_update_signal.connect(self.update_graph)
         self.controller.finished_signal.connect(self.on_alignment_finished)
         self.controller.start()

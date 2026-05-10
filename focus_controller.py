@@ -35,7 +35,8 @@ class FocusController(QThread):
             self.finished_signal.emit()
             return
             
-        img_data = self.engine.load_fits(path)
+        local_path = self.tsx.fetch_file(path)
+        img_data = self.engine.load_fits(local_path)
         if img_data is None:
             self.log_signal.emit("Failed to load initial FITS file. Aborting.")
             self.running = False
@@ -44,7 +45,7 @@ class FocusController(QThread):
             
         # 2. Auto-subframe
         self.log_signal.emit("Finding brightest star for auto-subframing...")
-        sx, sy, sw, sh = self.engine.auto_subframe_coords(img_data, box_size=250)
+        sx, sy, sw, sh = self.engine.auto_subframe_coords(img_data, box_size=400)
         self.log_signal.emit(f"Subframing around ({sx}, {sy}) size {sw}x{sh}")
         
         if not self.tsx.set_subframe(sx, sy, sw, sh):
@@ -61,7 +62,8 @@ class FocusController(QThread):
                 time.sleep(0.5)
                 continue
                 
-            img_data = self.engine.load_fits(path)
+            local_path = self.tsx.fetch_file(path)
+            img_data = self.engine.load_fits(local_path)
             if img_data is None:
                 continue
                 

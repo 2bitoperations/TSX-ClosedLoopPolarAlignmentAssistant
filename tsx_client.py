@@ -1,6 +1,8 @@
 import socket
 import json
 import logging
+import subprocess
+import os
 from typing import Optional, Dict, Any
 
 logger = logging.getLogger(__name__)
@@ -11,13 +13,12 @@ class TSXClient:
         self.port = port
         self.timeout = timeout
 
-    def _send_script(self, script: str) -> Optional[str]:
+    def _send_script(self, script: str, timeout_override: Optional[float] = None) -> Optional[str]:
         """Sends a JavaScript payload to the TSX TCP socket and returns the response."""
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(self.timeout)
-                s.connect((self.host, self.port))
-                
+            conn_timeout = timeout_override if timeout_override is not None else self.timeout
+            with socket.create_connection((self.host, self.port), timeout=conn_timeout) as s:
+
                 # TSX expects the script. We might need a newline terminator depending on TSX version,
                 # but usually the script block is sent followed by \r\n
                 payload = f"/* Java Script */\n{script}\n"
@@ -46,9 +47,7 @@ class TSXClient:
     def verify_connection(self) -> bool:
         """Verifies connection by requesting the TSX version."""
         script = '''
-var app = new Application();
-var version = app.version;
-var out = "Connected: TSX Version " + version;
+var out = "Connected: TSX Version " + Application.version;
 out;
 '''
         response = self._send_script(script)
@@ -61,7 +60,7 @@ out;
     def capture_image(self) -> Optional[str]:
         """Commands TSX to take an image using current TSX GUI settings and returns the saved file path."""
         script = f'''
-var cam = new ccdsoftCamera();
+var cam = ccdsoftCamera;
 cam.Asynchronous = 0;
 cam.AutoSaveOn = 1;
 try {{
@@ -72,7 +71,7 @@ try {{
 }}
 out;
 '''
-        response = self._send_script(script)
+        response = self._send_script(script, timeout_override=120.0)
         if not response:
             return None
         
@@ -81,8 +80,9 @@ out;
         try:
             # simple attempt to find json
             start_idx = response.find('{')
-            if start_idx != -1:
-                res_json = json.loads(response[start_idx:])
+            end_idx = response.rfind('}')
+            if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
+                res_json = json.loads(response[start_idx:end_idx+1])
                 if res_json.get("success"):
                     return res_json.get("path")
                 else:
@@ -97,13 +97,15 @@ out;
     def set_subframe(self, x: int, y: int, width: int, height: int) -> bool:
         """Sets a subframe for subsequent captures."""
         script = f'''
-var cam = new ccdsoftCamera();
+var cam = ccdsoftCamera;
 try {{
+    var bx = cam.BinX;
+    var by = cam.BinY;
     cam.Subframe = 1;
-    cam.SubframeLeft = {x};
-    cam.SubframeTop = {y};
-    cam.SubframeRight = {x + width};
-    cam.SubframeBottom = {y + height};
+    cam.SubframeLeft = {x} * bx;
+    cam.SubframeTop = {y} * by;
+    cam.SubframeRight = ({x} + {width}) * bx;
+    cam.SubframeBottom = ({y} + {height}) * by;
     var out = JSON.stringify({{"success": true}});
 }} catch (e) {{
     var out = JSON.stringify({{"success": false, "error": e.message}});
@@ -113,7 +115,7 @@ out;
         response = self._send_script(script)
         if not response:
             return False
-        if '"success": true' in response:
+        if '"success": true' in response or '"success":true' in response:
             return True
         logger.error(f"Failed to set subframe: {response}")
         return False
@@ -121,7 +123,7 @@ out;
     def clear_subframe(self) -> bool:
         """Clears any active subframe for full frame captures."""
         script = '''
-var cam = new ccdsoftCamera();
+var cam = ccdsoftCamera;
 try {
     cam.Subframe = 0;
     var out = JSON.stringify({"success": true});
@@ -133,34 +135,41 @@ out;
         response = self._send_script(script)
         if not response:
             return False
-        if '"success": true' in response:
+        if '"success": true' in response or '"success":true' in response:
             return True
         logger.error(f"Failed to clear subframe: {response}")
         return False
 
-    def plate_solve(self, fits_path: str) -> Optional[Dict[str, Any]]:
+    def plate_solve(self, fits_path: str, scale_hint: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Commands TSX to plate solve a given FITS image and returns RA, Dec, Scale."""
         fits_path_escaped = fits_path.replace('"', '\\"')
+        scale_js = f"il.scale = {scale_hint};\n    il.unknownScale = 0;" if scale_hint else "il.unknownScale = 1;"
         script = f'''
-var il = new ImageLink();
+var il = ImageLink;
 il.pathToFITS = "{fits_path_escaped}";
-il.unknownScale = 1;
+{scale_js}
 try {{
-    il.Execute();
-    var out = JSON.stringify({{"success": true, "ra": il.centerRightAscension, "dec": il.centerDeclination, "scale": il.imageScale}});
+    il.execute();
+    var res = ImageLinkResults;
+    if (res.succeeded) {{
+        var out = JSON.stringify({{"success": true, "ra": res.imageCenterRAJ2000, "dec": res.imageCenterDecJ2000, "scale": res.imageScale}});
+    }} else {{
+        var out = JSON.stringify({{"success": false, "error": res.errorText}});
+    }}
 }} catch(e) {{
     var out = JSON.stringify({{"success": false, "error": e.message}});
 }}
 out;
 '''
-        response = self._send_script(script)
+        response = self._send_script(script, timeout_override=120.0)
         if not response:
             return None
             
         try:
             start_idx = response.find('{')
-            if start_idx != -1:
-                res_json = json.loads(response[start_idx:])
+            end_idx = response.rfind('}')
+            if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
+                res_json = json.loads(response[start_idx:end_idx+1])
                 if res_json.get("success"):
                     return {"ra": res_json.get("ra"), "dec": res_json.get("dec"), "scale": res_json.get("scale")}
                 else:
@@ -174,18 +183,49 @@ out;
 
     def slew_ra(self, ra_offset_hours: float) -> bool:
         """Commands TSX to slew the mount relative to its current RA."""
-        # 1. Get current RA
-        # 2. Add offset
-        # 3. Slew
+        amount_deg = abs(ra_offset_hours) * 15.0
+        direction = "East" if ra_offset_hours > 0 else "West"
+        
         script = f'''
-var tel = new sky6RASCOMTele();
+var tel = sky6RASCOMTele;
 tel.Connect();
-tel.GetRaDec();
-var newRa = tel.dRa + {ra_offset_hours};
-var dec = tel.dDec;
 tel.Asynchronous = 0;
 try {{
-    tel.SlewToRaDec(newRa, dec, "TSX-CLPA Slew");
+    tel.Jog({amount_deg}, "{direction}");
+    var out = JSON.stringify({{"success": true}});
+}} catch(e) {{
+    var out = JSON.stringify({{"success": false, "error": e.message}});
+}}
+out;
+'''
+        response = self._send_script(script, timeout_override=60.0)
+        if not response:
+            return False
+            
+        try:
+            start_idx = response.find('{')
+            end_idx = response.rfind('}')
+            if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
+                res_json = json.loads(response[start_idx:end_idx+1])
+                if res_json.get("success"):
+                    return True
+                else:
+                    logger.error(f"TSX Slew Error: {res_json.get('error')}")
+                    return False
+        except json.JSONDecodeError:
+            pass
+
+        logger.error(f"Failed to parse slew response: {response}")
+        return False
+
+    def set_tracking(self, enable: bool) -> bool:
+        """Enables or disables mount tracking."""
+        track_val = 1 if enable else 0
+        script = f'''
+var tel = sky6RASCOMTele;
+tel.Connect();
+try {{
+    tel.SetTracking({track_val}, 0, 0.0, 0.0);
     var out = JSON.stringify({{"success": true}});
 }} catch(e) {{
     var out = JSON.stringify({{"success": false, "error": e.message}});
@@ -198,15 +238,32 @@ out;
             
         try:
             start_idx = response.find('{')
-            if start_idx != -1:
-                res_json = json.loads(response[start_idx:])
+            end_idx = response.rfind('}')
+            if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
+                res_json = json.loads(response[start_idx:end_idx+1])
                 if res_json.get("success"):
+                    logger.info(f"TSX tracking set to {enable}")
                     return True
                 else:
-                    logger.error(f"TSX Slew Error: {res_json.get('error')}")
+                    logger.error(f"TSX Tracking Error: {res_json.get('error')}")
                     return False
         except json.JSONDecodeError:
             pass
 
-        logger.error(f"Failed to parse slew response: {response}")
+        logger.error(f"Failed to parse tracking response: {response}")
         return False
+
+    def fetch_file(self, remote_path: str) -> str:
+        """Fetches a remote file via SCP if TSX is running on another machine."""
+        if self.host in ['localhost', '127.0.0.1', '::1']:
+            return remote_path
+            
+        local_path = f"/tmp/{os.path.basename(remote_path)}"
+        try:
+            logger.debug(f"Fetching remote file: {remote_path} to {local_path}")
+            # Revert SCP quoting: bare string works correctly due to subprocess array handling
+            subprocess.run(["scp", f"{self.host}:{remote_path}", local_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return local_path
+        except subprocess.CalledProcessError as e:
+            logger.error(f"Failed to fetch remote FITS file via SCP: {e}")
+            return remote_path # Fallback

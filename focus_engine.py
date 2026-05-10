@@ -160,9 +160,11 @@ class FocusEngine:
             logger.error(f"Failed to load FITS file {filepath}: {e}")
             return None
 
-    def auto_subframe_coords(self, image: np.ndarray, box_size=200):
+    def auto_subframe_coords(self, image: np.ndarray, box_size=400):
         h, w = image.shape
-        px, py = find_brightest_pixel(image)
+        # Blur the image to destroy single-pixel hot pixels and favor large, bright stars
+        blurred = cv2.GaussianBlur(image, (11, 11), 0)
+        px, py = find_brightest_pixel(blurred)
         
         half = 20
         y1, y2 = max(0, py - half), min(h, py + half)
@@ -224,7 +226,11 @@ class FocusEngine:
         img_max = np.max(image)
         if img_max == img_min:
             return np.zeros(image.shape, dtype=np.uint8)
-        norm = (image - img_min) / (img_max - img_min) * 255.0
+            
+        # Use a non-linear log stretch to pull up faint diffraction spikes
+        f_img = image - img_min
+        log_img = np.log1p(f_img)
+        norm = (log_img / np.log1p(img_max - img_min)) * 255.0
         return norm.astype(np.uint8)
 
     def calculate_bahtinov(self, image: np.ndarray):
