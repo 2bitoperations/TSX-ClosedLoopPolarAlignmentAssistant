@@ -3,10 +3,15 @@ from tsx_client import TSXClient
 import os
 
 # These are live tests that actually connect to the hardware and slew the mount.
-# Use with caution!
+# They only run when TSX_LIVE_TESTS=1 is set in the environment.
 
 HOST = 'smudgefinder-mini'
 PORT = 3040
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("TSX_LIVE_TESTS") != "1",
+    reason="Live hardware test: set TSX_LIVE_TESTS=1 to run",
+)
 
 @pytest.fixture(scope="module")
 def client():
@@ -50,7 +55,6 @@ def test_live_subframe_capture(client):
     # Restore full frame
     assert client.clear_subframe() is True
 
-def test_live_slew_ra(client):
-    """Slews the mount by a tiny amount (0.01 hours ~ 0.15 degrees)"""
-    offset = 0.01
-    assert client.slew_ra(offset) is True
+def test_live_jog_ra(client):
+    """Jogs the mount by a tiny amount (9 arcminutes on the sky)"""
+    assert client.jog_ra(9.0) is True

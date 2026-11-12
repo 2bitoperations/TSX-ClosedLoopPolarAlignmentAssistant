@@ -7,7 +7,7 @@ import pyqtgraph as pg
 import logging
 import numpy as np
 import cv2
-from alignment_controller import AlignmentController
+from alignment_controller import AlignmentController, DEFAULT_SWEEP_DEG, MIN_SWEEP_DEG, MAX_SWEEP_DEG
 from math_engine import MathEngine
 from calibration_wizard import CalibrationWizard
 from focus_engine import FocusEngine
@@ -87,9 +87,21 @@ class MainWindow(QMainWindow):
             
         self.scale_spinbox.valueChanged.connect(lambda v: self.config_manager.set("image_scale", v if v > 0.0 else None))
         
+        self.sweep_label = QLabel("RA Sweep (°):")
+        self.sweep_spinbox = QDoubleSpinBox()
+        self.sweep_spinbox.setDecimals(0)
+        self.sweep_spinbox.setRange(MIN_SWEEP_DEG, MAX_SWEEP_DEG)
+        self.sweep_spinbox.setSingleStep(5.0)
+        self.sweep_spinbox.setToolTip("Total RA axis rotation across the 3 points. Wider is more accurate.")
+        self.sweep_spinbox.setValue(float(self.config_manager.get("sweep_deg", DEFAULT_SWEEP_DEG)))
+        self.sweep_spinbox.valueChanged.connect(lambda v: self.config_manager.set("sweep_deg", v))
+        
         control_layout.addSpacing(20)
         control_layout.addWidget(self.scale_label)
         control_layout.addWidget(self.scale_spinbox)
+        control_layout.addSpacing(20)
+        control_layout.addWidget(self.sweep_label)
+        control_layout.addWidget(self.sweep_spinbox)
         control_layout.addStretch()
         control_layout.addWidget(self.wizard_btn)
         control_layout.addWidget(self.reset_btn)
@@ -278,6 +290,7 @@ class MainWindow(QMainWindow):
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.wizard_btn.setEnabled(False)
+        self.sweep_spinbox.setEnabled(False)
         
         # Clear graph
         self.graph_x_data = []
@@ -300,7 +313,8 @@ class MainWindow(QMainWindow):
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.wizard_btn.setEnabled(True)
-        self.update_instruction("Alignment stopped.")
+        self.sweep_spinbox.setEnabled(True)
+        self.update_status("Alignment stopped.", False)
 
     def run_wizard(self):
         wizard = CalibrationWizard(self.tsx_client, self.config_manager, self)

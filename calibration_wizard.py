@@ -1,38 +1,51 @@
 from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QMessageBox, QProgressDialog
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from tsx_client import TSXClient
+from math_engine import MathEngine, Observation, Site
 import logging
-import math
 
 logger = logging.getLogger(__name__)
 
 class CalibrationWorker(QThread):
-    finished_signal = pyqtSignal(dict)
+    finished_signal = pyqtSignal(object, object) # Observation, Site
     error_signal = pyqtSignal(str)
     
-    def __init__(self, tsx_client: TSXClient):
+    def __init__(self, tsx_client: TSXClient, scale_hint=None):
         super().__init__()
         self.tsx = tsx_client
+        self.scale_hint = scale_hint
         
     def run(self):
+        # The measurement assumes the mount tracks between the two frames.
+        if not self.tsx.set_tracking(True):
+            self.error_signal.emit("Could not enable tracking.")
+            return
+            
         # Just do a capture and solve honoring TSX settings
         path = self.tsx.capture_image()
         if not path:
             self.error_signal.emit("Image capture failed.")
             return
             
-        res = self.tsx.plate_solve(path)
+        res = self.tsx.plate_solve(path, scale_hint=self.scale_hint)
         if not res:
             self.error_signal.emit("Plate solve failed.")
             return
             
-        self.finished_signal.emit(res)
+        exposure = self.tsx.get_exposure_info(path)
+        if exposure is None:
+            self.error_signal.emit("Could not read the frame's FITS header.")
+            return
+            
+        observation = Observation(res['ra'] * 15.0, res['dec'], exposure.utc_mid)
+        self.finished_signal.emit(observation, Site(exposure.latitude_deg, exposure.longitude_deg, exposure.elevation_m))
 
 class CalibrationWizard(QDialog):
     def __init__(self, tsx_client: TSXClient, config_manager, parent=None):
         super().__init__(parent)
         self.tsx = tsx_client
         self.config = config_manager
+        self.math_engine = MathEngine()
         
         self.setWindowTitle("Mount Screw Calibration Wizard")
         self.resize(500, 400)
@@ -81,13 +94,13 @@ class CalibrationWizard(QDialog):
         self.instruction_label.setText(f"Capturing initial image for {self.axis_calibrating}...")
         self.action_btn.setEnabled(False)
         
-        self.worker = CalibrationWorker(self.tsx)
+        self.worker = CalibrationWorker(self.tsx, self.config.get("image_scale", None))
         self.worker.finished_signal.connect(self.on_point1_done)
         self.worker.error_signal.connect(self.on_error)
         self.worker.start()
         
-    def on_point1_done(self, res):
-        self.point1 = res
+    def on_point1_done(self, observation, site):
+        self.point1 = observation
         self.state = 'WAITING_FOR_TURN'
         self.instruction_label.setText(f"Initial {self.axis_calibrating} image solved.\n\n"
                                        f"Please turn your {self.axis_calibrating.lower()} adjustment screw EXACTLY 2 FULL TURNS.\n\n"
@@ -99,29 +112,19 @@ class CalibrationWizard(QDialog):
         self.instruction_label.setText(f"Capturing second image for {self.axis_calibrating}...")
         self.action_btn.setEnabled(False)
         
-        self.worker = CalibrationWorker(self.tsx)
+        self.worker = CalibrationWorker(self.tsx, self.config.get("image_scale", None))
         self.worker.finished_signal.connect(self.on_point2_done)
         self.worker.error_signal.connect(self.on_error)
         self.worker.start()
         
-    def on_point2_done(self, res):
-        self.point2 = res
+    def on_point2_done(self, observation, site):
+        self.point2 = observation
         
-        # Calculate arcminutes between point1 and point2
-        # Great circle distance approximation
-        ra1, dec1 = math.radians(self.point1['ra']), math.radians(self.point1['dec'])
-        ra2, dec2 = math.radians(self.point2['ra']), math.radians(self.point2['dec'])
-        
-        # Haversine formula
-        dlon = ra2 - ra1
-        dlat = dec2 - dec1
-        a = math.sin(dlat/2)**2 + math.cos(dec1) * math.cos(dec2) * math.sin(dlon/2)**2
-        c = 2 * math.asin(math.sqrt(a))
-        degrees_delta = math.degrees(c)
-        arcmin_delta = degrees_delta * 60.0
+        alt_arcmin, az_arcmin = self.math_engine.measure_knob_turn(self.point1, self.point2, site)
+        measured_arcmin = az_arcmin if self.axis_calibrating == 'AZIMUTH' else alt_arcmin
         
         # 2 turns were made
-        arcmin_per_turn = arcmin_delta / 2.0
+        arcmin_per_turn = abs(measured_arcmin) / 2.0
         
         if self.axis_calibrating == 'AZIMUTH':
             self.config.set("azimuth_arcmin_per_turn", arcmin_per_turn)

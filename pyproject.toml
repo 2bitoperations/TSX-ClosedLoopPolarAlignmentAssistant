@@ -9,6 +9,7 @@ dependencies = [
     "PyQt6-Qt6~=6.6.0",
     "pyqtgraph~=0.13.3",
     "astropy>=6.0.0",
+    "pyerfa>=2.0.0",
     "opencv-python>=4.8.0",
     "numba>=0.58.0",
     "pytest>=9.0.3",

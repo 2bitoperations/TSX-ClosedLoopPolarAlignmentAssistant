@@ -3,9 +3,20 @@ import json
 import logging
 import subprocess
 import os
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 
+from astropy.io import fits
+
 logger = logging.getLogger(__name__)
+
+@dataclass(frozen=True)
+class ExposureInfo:
+    utc_mid: datetime  # Naive UTC at mid-exposure
+    latitude_deg: float
+    longitude_deg: float  # East positive
+    elevation_m: float
 
 class TSXClient:
     def __init__(self, host: str, port: int = 3040, timeout: float = 10.0):
@@ -181,24 +192,27 @@ out;
         logger.error(f"Failed to parse plate solve response: {response}")
         return None
 
-    def slew_ra(self, ra_offset_hours: float) -> bool:
-        """Commands TSX to slew the mount relative to its current RA."""
-        amount_deg = abs(ra_offset_hours) * 15.0
-        direction = "East" if ra_offset_hours > 0 else "West"
-        
+    def jog_ra(self, arcmin: float) -> bool:
+        """
+        Jogs the mount in RA. Positive is East. TSX takes an on-sky distance in
+        arcminutes, so the RA axis rotates by arcmin / cos(dec).
+        """
+        amount = abs(arcmin)
+        direction = "East" if arcmin > 0 else "West"
+
         script = f'''
 var tel = sky6RASCOMTele;
 tel.Connect();
 tel.Asynchronous = 0;
 try {{
-    tel.Jog({amount_deg}, "{direction}");
+    tel.Jog({amount}, "{direction}");
     var out = JSON.stringify({{"success": true}});
 }} catch(e) {{
     var out = JSON.stringify({{"success": false, "error": e.message}});
 }}
 out;
 '''
-        response = self._send_script(script, timeout_override=60.0)
+        response = self._send_script(script, timeout_override=120.0)
         if not response:
             return False
             
@@ -225,7 +239,7 @@ out;
 var tel = sky6RASCOMTele;
 tel.Connect();
 try {{
-    tel.SetTracking({track_val}, 0, 0.0, 0.0);
+    tel.SetTracking({track_val}, 1, 0.0, 0.0);
     var out = JSON.stringify({{"success": true}});
 }} catch(e) {{
     var out = JSON.stringify({{"success": false, "error": e.message}});
@@ -252,6 +266,21 @@ out;
 
         logger.error(f"Failed to parse tracking response: {response}")
         return False
+
+    def get_exposure_info(self, fits_path: str) -> Optional[ExposureInfo]:
+        """Reads when and where a frame was taken from its FITS header."""
+        try:
+            header = fits.getheader(self.fetch_file(fits_path))
+            start = datetime.fromisoformat(header["DATE-OBS"])
+            return ExposureInfo(
+                utc_mid=start + timedelta(seconds=float(header["EXPTIME"]) / 2.0),
+                latitude_deg=float(header["OBSGEO-B"]),
+                longitude_deg=float(header["OBSGEO-L"]),
+                elevation_m=float(header["OBSGEO-H"]),
+            )
+        except (OSError, KeyError, ValueError) as e:
+            logger.error(f"Failed to read FITS header of {fits_path}: {e}")
+            return None
 
     def fetch_file(self, remote_path: str) -> str:
         """Fetches a remote file via SCP if TSX is running on another machine."""

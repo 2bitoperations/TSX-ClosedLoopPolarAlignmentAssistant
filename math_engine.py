@@ -1,99 +1,186 @@
 import math
-from typing import Tuple, List
+from dataclasses import dataclass
+from datetime import datetime
+from typing import List, Sequence, Tuple
+
+import erfa
+import numpy as np
+
+ARCMIN_PER_RADIAN = 180.0 * 60.0 / math.pi
+SIDEREAL_DAY_SECONDS = 86164.0905
+SIDEREAL_RATE_RAD_PER_SEC = 2.0 * math.pi / SIDEREAL_DAY_SECONDS
+
+# TSX's E/W Jog is an on-sky distance, so the axis rotation it produces grows as
+# 1/cos(dec). Close to the pole a small dec error becomes a large rotation error.
+MAX_JOG_ABS_DEC_DEG = 85.0
+
+# Above this, one knob's motion is barely distinguishable from the other's: the
+# scope is close to the plane containing the two adjustment axes (the prime vertical).
+POOR_GEOMETRY_CONDITION = 10.0
+
+OBSERVING_WAVELENGTH_MICRONS = 0.55
+
+
+@dataclass(frozen=True)
+class Site:
+    latitude_deg: float
+    longitude_deg: float  # East positive
+    elevation_m: float
+    temperature_c: float = 10.0
+    relative_humidity: float = 0.5
+
+    @property
+    def pressure_hpa(self) -> float:
+        """Standard-atmosphere pressure at the site's elevation."""
+        return 1013.25 * (1.0 - 2.25577e-5 * self.elevation_m) ** 5.25588
+
+
+@dataclass(frozen=True)
+class Observation:
+    ra_j2000_deg: float
+    dec_j2000_deg: float
+    utc_mid: datetime  # Naive UTC at mid-exposure
+
+
+@dataclass(frozen=True)
+class PolarError:
+    """Where the mount's axis sits relative to the celestial pole."""
+    alt_arcmin: float  # Positive: axis is above the pole
+    az_arcmin: float  # Positive: axis is east of the pole, as an on-sky distance
+    mount_az_arcmin: float  # The same error as a rotation of the mount about vertical
+
+    @property
+    def total_arcmin(self) -> float:
+        return math.hypot(self.alt_arcmin, self.az_arcmin)
+
+
+def _rotate(vector: np.ndarray, axis: np.ndarray, angle_rad: float) -> np.ndarray:
+    """Rodrigues rotation of vector about a unit axis."""
+    cos_a, sin_a = math.cos(angle_rad), math.sin(angle_rad)
+    return (vector * cos_a + np.cross(axis, vector) * sin_a
+            + axis * np.dot(axis, vector) * (1.0 - cos_a))
+
 
 class MathEngine:
-    def __init__(self):
-        pass
-        
-    def _to_radians(self, deg: float) -> float:
-        return deg * math.pi / 180.0
-        
-    def _to_degrees(self, rad: float) -> float:
-        return rad * 180.0 / math.pi
+    """
+    Polar alignment math in an Earth-fixed frame.
 
-    def stereographic_projection(self, ra: float, dec: float, pole_ra: float = 0.0, pole_dec: float = 90.0) -> Tuple[float, float]:
-        """
-        Projects RA/Dec (in degrees) to a 2D plane centered on the given pole.
-        Returns x, y in arcminutes.
-        """
-        ra_rad = self._to_radians(ra)
-        dec_rad = self._to_radians(dec)
-        pole_ra_rad = self._to_radians(pole_ra)
-        pole_dec_rad = self._to_radians(pole_dec)
-        
-        # Standard stereographic projection formulas
-        # Assuming pole_dec is 90 for North Pole
-        if pole_dec > 0:
-            # North pole projection
-            r = 2 * math.tan(math.pi/4 - dec_rad/2)
-            theta = ra_rad - pole_ra_rad
-        else:
-            # South pole projection
-            r = 2 * math.tan(math.pi/4 + dec_rad/2)
-            theta = pole_ra_rad - ra_rad
-            
-        x = r * math.sin(theta)
-        y = -r * math.cos(theta) # Y points towards Dec=90
-        
-        # Convert radians to arcminutes (approximate small angle)
-        # 1 radian = 180*60/pi arcminutes ~ 3437.7 arcmin
-        scale = 3437.74677
-        return x * scale, y * scale
+    Vectors are unit vectors in the HA/Dec frame of date: +x is on the meridian
+    at HA 0, +y is East (HA -6h), and +z is the true north celestial pole.
 
-    def calculate_circumcenter(self, p1: Tuple[float, float], p2: Tuple[float, float], p3: Tuple[float, float]) -> Tuple[float, float]:
-        """
-        Calculates the circumcenter of three 2D points.
-        Returns (cx, cy).
-        """
-        d = 2 * (p1[0] * (p2[1] - p3[1]) + p2[0] * (p3[1] - p1[1]) + p3[0] * (p1[1] - p2[1]))
-        if d == 0:
-            raise ValueError("The points are collinear, cannot calculate circumcenter.")
-            
-        cx = ((p1[0]**2 + p1[1]**2) * (p2[1] - p3[1]) + (p2[0]**2 + p2[1]**2) * (p3[1] - p1[1]) + (p3[0]**2 + p3[1]**2) * (p1[1] - p2[1])) / d
-        cy = ((p1[0]**2 + p1[1]**2) * (p3[0] - p2[0]) + (p2[0]**2 + p2[1]**2) * (p1[0] - p3[0]) + (p3[0]**2 + p3[1]**2) * (p2[0] - p1[0])) / d
-        
-        return cx, cy
+    Working here rather than in RA/Dec is what makes tracking harmless: in this
+    frame both tracking and RA slews are rotations about the mount's own axis.
+    The pointing therefore stays on one circle about that axis no matter how far
+    the axis is from the pole, so drift from a misaligned mount cannot bias the
+    fit. The site's latitude, not the scope's declination, decides the hemisphere.
+    """
 
-    def calculate_polar_error(self, points: List[Tuple[float, float]], hemisphere: str = 'N') -> Tuple[float, float, float, float]:
-        """
-        Given 3 RA/Dec points (in degrees), calculates the center of rotation
-        and the offset to the pole.
-        Returns (mech_x, mech_y, error_az, error_alt) in arcminutes.
-        Note: The mapping to Alt/Az relies on camera orientation or local hour angle.
-        For now, this assumes a simplified projection where X ~ Az and Y ~ Alt 
-        relative to the celestial pole on the projected plane.
-        """
-        if len(points) != 3:
+    def observed_vector(self, observation: Observation, site: Site) -> np.ndarray:
+        """Converts a J2000 solve to the direction the scope physically points."""
+        when = observation.utc_mid
+        seconds = when.second + when.microsecond / 1e6
+        utc1, utc2 = erfa.dtf2d("UTC", when.year, when.month, when.day,
+                                when.hour, when.minute, seconds)
+        # Handles precession, nutation, aberration, and refraction, offline.
+        _, _, hour_angle, dec, _, _ = erfa.atco13(
+            math.radians(observation.ra_j2000_deg), math.radians(observation.dec_j2000_deg),
+            0.0, 0.0, 0.0, 0.0, utc1, utc2, 0.0,
+            math.radians(site.longitude_deg), math.radians(site.latitude_deg), site.elevation_m,
+            0.0, 0.0, site.pressure_hpa, site.temperature_c, site.relative_humidity,
+            OBSERVING_WAVELENGTH_MICRONS)
+        return np.array([math.cos(dec) * math.cos(hour_angle),
+                         -math.cos(dec) * math.sin(hour_angle),
+                         math.sin(dec)])
+
+    def fit_mount_axis(self, vectors: Sequence[np.ndarray], site: Site) -> np.ndarray:
+        """Returns the mount's rotation axis, oriented toward the site's pole."""
+        if len(vectors) != 3:
             raise ValueError("Exactly 3 points are required to calculate the mechanical axis.")
-            
-        pole_dec = 90.0 if hemisphere == 'N' else -90.0
-        # Use the first point's RA as the projection center RA to minimize distortion
-        pole_ra = points[0][0]
-        
-        proj_points = [self.stereographic_projection(ra, dec, pole_ra, pole_dec) for ra, dec in points]
-        
-        # Calculate mechanical axis (center of rotation)
-        mech_x, mech_y = self.calculate_circumcenter(proj_points[0], proj_points[1], proj_points[2])
-        
-        # The pole in this projection is at (0, 0)
-        # So the vector from mechanical axis to pole is (0 - mech_x, 0 - mech_y)
-        error_x = -mech_x
-        error_y = -mech_y
-        
-        # We roughly map X to Azimuth error and Y to Altitude error.
-        # A more rigorous transformation requires Local Sidereal Time and Latitude.
-        # We will refine this if needed, but this provides a working 2D vector for the UI.
-        return mech_x, mech_y, error_x, error_y
+        normal = np.cross(vectors[1] - vectors[0], vectors[2] - vectors[0])
+        length = np.linalg.norm(normal)
+        if length < 1e-12:
+            raise ValueError("The points are collinear, cannot calculate the mount axis.")
+        axis = normal / length
+        return axis if axis[2] * self._hemisphere(site) > 0 else -axis
 
-    def calculate_single_offset(self, ra: float, dec: float, target_x: float, target_y: float, hemisphere: str = 'N', pole_ra: float = 0.0) -> Tuple[float, float]:
+    def swept_angle_deg(self, vectors: Sequence[np.ndarray], axis: np.ndarray) -> float:
+        """The largest rotation about the axis separating any two of the vectors."""
+        projected = [v - axis * np.dot(axis, v) for v in vectors]
+        largest = 0.0
+        for i, first in enumerate(projected):
+            for second in projected[i + 1:]:
+                cosine = np.dot(first, second) / (np.linalg.norm(first) * np.linalg.norm(second))
+                largest = max(largest, math.degrees(math.acos(float(np.clip(cosine, -1.0, 1.0)))))
+        return largest
+
+    def polar_error(self, axis: np.ndarray, site: Site) -> PolarError:
+        """Splits the axis's offset from the pole into altitude and azimuth."""
+        # At either pole, +x points toward the zenith and +y points East.
+        alt = math.atan2(axis[0], abs(axis[2]))
+        az = math.atan2(axis[1], abs(axis[2]))
+        return PolarError(alt_arcmin=alt * ARCMIN_PER_RADIAN,
+                          az_arcmin=az * ARCMIN_PER_RADIAN,
+                          mount_az_arcmin=az * ARCMIN_PER_RADIAN / math.cos(math.radians(site.latitude_deg)))
+
+    def tracked_vector(self, reference: np.ndarray, axis: np.ndarray, elapsed_seconds: float) -> np.ndarray:
+        """Where a scope at reference points after tracking about axis, knobs untouched."""
+        northward_axis = axis if axis[2] >= 0 else -axis
+        return _rotate(reference, northward_axis, -SIDEREAL_RATE_RAD_PER_SEC * elapsed_seconds)
+
+    def knob_rotation(self, predicted: np.ndarray, measured: np.ndarray, site: Site) -> Tuple[float, float, float]:
         """
-        For Phase 3: Project a single new solve and calculate distance to the target mechanical axis.
+        Solves for the altitude and azimuth knob rotations that carry predicted to measured.
+        Returns (alt_rad, mount_az_rad, condition_number). Positive alt raises the axis;
+        positive az moves it East.
         """
-        pole_dec = 90.0 if hemisphere == 'N' else -90.0
-        x, y = self.stereographic_projection(ra, dec, pole_ra, pole_dec)
-        
-        # The error is how far the current point is from the target.
-        err_x = target_x - x
-        err_y = target_y - y
-        
-        return err_x, err_y
+        alt_axis, az_axis = self._knob_axes(site)
+        alt, az = 0.0, 0.0
+        jacobian = np.zeros((3, 2))
+        # Iterated because a multi-degree knob turn is outside the small-angle regime.
+        for _ in range(4):
+            current = self._apply_knobs(predicted, alt, az, alt_axis, az_axis)
+            jacobian = np.column_stack([np.cross(alt_axis, current), np.cross(az_axis, current)])
+            step, *_ = np.linalg.lstsq(jacobian, measured - current, rcond=None)
+            alt += float(step[0])
+            az += float(step[1])
+        return alt, az, float(np.linalg.cond(jacobian))
+
+    def apply_knob_rotation(self, axis: np.ndarray, alt_rad: float, az_rad: float, site: Site) -> np.ndarray:
+        """Returns the mount axis after the given knob rotations."""
+        alt_axis, az_axis = self._knob_axes(site)
+        return self._apply_knobs(axis, alt_rad, az_rad, alt_axis, az_axis)
+
+    def measure_knob_turn(self, before: Observation, after: Observation, site: Site) -> Tuple[float, float]:
+        """
+        Calibration: measures a knob turn between two solves while tracking.
+        The axis is taken to be the pole, since it isn't known yet. The resulting
+        error is the polar error times the rotation of the sky between the frames,
+        which is well under an arcminute for a one-minute gap.
+        Returns (alt_arcmin, mount_az_arcmin).
+        """
+        elapsed = (after.utc_mid - before.utc_mid).total_seconds()
+        pole = np.array([0.0, 0.0, 1.0])
+        predicted = self.tracked_vector(self.observed_vector(before, site), pole, elapsed)
+        alt, az, _ = self.knob_rotation(predicted, self.observed_vector(after, site), site)
+        return alt * ARCMIN_PER_RADIAN, az * ARCMIN_PER_RADIAN
+
+    def jog_arcmin(self, axis_rotation_deg: float, dec_deg: float) -> float:
+        """The signed on-sky E/W Jog amount that rotates the RA axis by the given angle."""
+        if abs(dec_deg) > MAX_JOG_ABS_DEC_DEG:
+            raise ValueError(f"Dec {dec_deg:.1f}° is too close to the pole to jog in RA safely. "
+                             f"Point below {MAX_JOG_ABS_DEC_DEG:.0f}° Dec.")
+        return axis_rotation_deg * 60.0 * math.cos(math.radians(dec_deg))
+
+    def _hemisphere(self, site: Site) -> float:
+        return 1.0 if site.latitude_deg >= 0 else -1.0
+
+    def _knob_axes(self, site: Site) -> Tuple[np.ndarray, np.ndarray]:
+        """Unit axes about which a positive rotation raises the axis and moves it East."""
+        hemisphere = self._hemisphere(site)
+        latitude = math.radians(site.latitude_deg)
+        zenith = np.array([math.cos(latitude), 0.0, math.sin(latitude)])
+        return np.array([0.0, hemisphere, 0.0]), -hemisphere * zenith
+
+    def _apply_knobs(self, vector: np.ndarray, alt_rad: float, az_rad: float,
+                     alt_axis: np.ndarray, az_axis: np.ndarray) -> np.ndarray:
+        return _rotate(_rotate(vector, az_axis, az_rad), alt_axis, alt_rad)
