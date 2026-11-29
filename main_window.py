@@ -10,6 +10,8 @@ import cv2
 from alignment_controller import AlignmentController, DEFAULT_SWEEP_DEG, MIN_SWEEP_DEG, MAX_SWEEP_DEG
 from math_engine import MathEngine
 from calibration_wizard import CalibrationWizard
+from astap_client import AstapClient, find_astap
+from astap_dialog import AstapDialog
 from focus_engine import FocusEngine
 from focus_controller import FocusController
 
@@ -107,6 +109,17 @@ class MainWindow(QMainWindow):
         control_layout.addWidget(self.reset_btn)
         
         pa_layout.addLayout(control_layout)
+
+        # Plate solver: ASTAP when found, TSX Image Link otherwise
+        solver_layout = QHBoxLayout()
+        self.solver_label = QLabel()
+        self.astap_btn = QPushButton("Set ASTAP Location…")
+        self.astap_btn.setToolTip("Point the app at ASTAP and its star database if they aren't in the standard places")
+        self.astap_btn.clicked.connect(self.configure_astap)
+        solver_layout.addWidget(self.solver_label, 1)
+        solver_layout.addWidget(self.astap_btn)
+        pa_layout.addLayout(solver_layout)
+        self.refresh_solver_label()
         
         # Splitter for Log (Left) and Content (Right)
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -291,6 +304,7 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(True)
         self.wizard_btn.setEnabled(False)
         self.sweep_spinbox.setEnabled(False)
+        self.astap_btn.setEnabled(False)
         
         # Clear graph
         self.graph_x_data = []
@@ -298,7 +312,11 @@ class MainWindow(QMainWindow):
         self.error_plot.setData([], [])
         self.latest_point_plot.setData([], [])
         
-        self.controller = AlignmentController(self.tsx_client, self.config_manager, self.math_engine)
+        setup = self.astap_setup()
+        astap = AstapClient(setup) if setup.usable else None
+        logging.getLogger(__name__).info(
+            f"Plate solver: {setup.describe() if astap else 'TSX Image Link (' + setup.describe() + ')'}")
+        self.controller = AlignmentController(self.tsx_client, self.config_manager, self.math_engine, astap=astap)
         self.controller.instruction_signal.connect(self.update_instruction)
         self.controller.status_signal.connect(self.update_status)
         self.controller.graph_update_signal.connect(self.update_graph)
@@ -314,7 +332,25 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(False)
         self.wizard_btn.setEnabled(True)
         self.sweep_spinbox.setEnabled(True)
+        self.astap_btn.setEnabled(True)
         self.update_status("Alignment stopped.", False)
+
+    def astap_setup(self):
+        return find_astap(self.config_manager.get("astap_path"), self.config_manager.get("astap_db_dir"))
+
+    def refresh_solver_label(self):
+        setup = self.astap_setup()
+        if setup.usable:
+            self.solver_label.setText(f"Plate solver: {setup.describe()}")
+            self.solver_label.setStyleSheet("color: #2e7d32;")
+        else:
+            self.solver_label.setText(f"Plate solver: TSX Image Link. {setup.describe()}; "
+                                      f"TSX can hang on shaky frames. Install ASTAP or set its location →")
+            self.solver_label.setStyleSheet("color: #e65100; font-weight: bold;")
+
+    def configure_astap(self):
+        if AstapDialog(self.config_manager, self).exec():
+            self.refresh_solver_label()
 
     def run_wizard(self):
         wizard = CalibrationWizard(self.tsx_client, self.config_manager, self)

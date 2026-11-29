@@ -10,9 +10,15 @@ ARCMIN_PER_RADIAN = 180.0 * 60.0 / math.pi
 SIDEREAL_DAY_SECONDS = 86164.0905
 SIDEREAL_RATE_RAD_PER_SEC = 2.0 * math.pi / SIDEREAL_DAY_SECONDS
 
-# TSX's E/W Jog is an on-sky distance, so the axis rotation it produces grows as
-# 1/cos(dec). Close to the pole a small dec error becomes a large rotation error.
+# TSX's E/W Jog is an on-sky distance, which TSX turns into an axis rotation
+# using the Dec the *mount* reports, as 1/cos(dec). Near 90 that blows up. An
+# unsynced mount at home reports ~89.9 (2026-11-28: a 15° request flipped the
+# pier side, and the next jog did nothing).
 MAX_JOG_ABS_DEC_DEG = 85.0
+
+# A circle fitted through points this close to the axis says little about where
+# the axis is, and the error shows up in Phase 3 as a slow drift of the readout.
+MIN_AXIS_DISTANCE_DEG = 5.0
 
 # Above this, one knob's motion is barely distinguishable from the other's: the
 # scope is close to the plane containing the two adjustment axes (the prime vertical).
@@ -113,6 +119,19 @@ class MathEngine:
                 largest = max(largest, math.degrees(math.acos(float(np.clip(cosine, -1.0, 1.0)))))
         return largest
 
+    def step_angles_deg(self, vectors: Sequence[np.ndarray], axis: np.ndarray) -> List[float]:
+        """The rotation about the axis between each consecutive pair of vectors."""
+        projected = [v - axis * np.dot(axis, v) for v in vectors]
+        angles = []
+        for first, second in zip(projected, projected[1:]):
+            cosine = np.dot(first, second) / (np.linalg.norm(first) * np.linalg.norm(second))
+            angles.append(math.degrees(math.acos(float(np.clip(cosine, -1.0, 1.0)))))
+        return angles
+
+    def axis_distance_deg(self, vector: np.ndarray, axis: np.ndarray) -> float:
+        """How far the scope points from the mount's axis: 90 minus the Dec in the mount's own frame."""
+        return math.degrees(math.acos(float(np.clip(abs(np.dot(vector, axis)), -1.0, 1.0))))
+
     def polar_error(self, axis: np.ndarray, site: Site) -> PolarError:
         """Splits the axis's offset from the pole into altitude and azimuth."""
         # At either pole, +x points toward the zenith and +y points East.
@@ -165,10 +184,14 @@ class MathEngine:
         return alt * ARCMIN_PER_RADIAN, az * ARCMIN_PER_RADIAN
 
     def jog_arcmin(self, axis_rotation_deg: float, dec_deg: float) -> float:
-        """The signed on-sky E/W Jog amount that rotates the RA axis by the given angle."""
+        """
+        The signed on-sky E/W Jog amount that rotates the RA axis by the given angle.
+        dec_deg must be the Dec the mount reports, since that is what TSX divides by.
+        """
         if abs(dec_deg) > MAX_JOG_ABS_DEC_DEG:
-            raise ValueError(f"Dec {dec_deg:.1f}° is too close to the pole to jog in RA safely. "
-                             f"Point below {MAX_JOG_ABS_DEC_DEG:.0f}° Dec.")
+            raise ValueError(f"The mount reports Dec {dec_deg:.1f}°, too close to its axis to jog in RA "
+                             f"safely (an unsynced mount at home reports about 90°). Move the Dec axis "
+                             f"until the mount reports below {MAX_JOG_ABS_DEC_DEG:.0f}°.")
         return axis_rotation_deg * 60.0 * math.cos(math.radians(dec_deg))
 
     def _hemisphere(self, site: Site) -> float:

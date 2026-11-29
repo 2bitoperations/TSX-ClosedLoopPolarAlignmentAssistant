@@ -5,7 +5,7 @@ from unittest.mock import patch, MagicMock
 import numpy as np
 from astropy.io import fits
 
-from tsx_client import TSXClient
+from tsx_client import PLATE_SOLVE_TIMEOUT_S, TSXClient
 
 @patch('tsx_client.socket.create_connection')
 def test_verify_connection_success(mock_create_connection):
@@ -91,3 +91,80 @@ def test_get_exposure_info_reads_mid_exposure_time_and_site(tmp_path):
 
 def test_get_exposure_info_reports_missing_file_as_none(tmp_path):
     assert TSXClient('localhost', 3040).get_exposure_info(str(tmp_path / "missing.fit")) is None
+
+
+@patch('tsx_client.socket.create_connection')
+def test_plate_solve_gives_up_after_short_timeout(mock_create_connection):
+    import socket
+    mock_create_connection.return_value.__enter__.return_value.recv.side_effect = socket.timeout
+
+    client = TSXClient('smudgefinder-mini', 3040)
+    assert client.plate_solve('/tmp/test.fit') is None
+    assert PLATE_SOLVE_TIMEOUT_S == 15.0
+    mock_create_connection.assert_called_once_with(('smudgefinder-mini', 3040), timeout=15.0)
+
+
+@pytest.mark.parametrize("reply", [
+    b"NG|Another socket command is still in progress. Error = 219",
+    b"Error: Another script is running!|No error. Error = 0.",
+])
+@patch('tsx_client.socket.create_connection')
+def test_busy_replies_mark_tsx_as_stuck(mock_create_connection, reply):
+    # Both replies seen on 2026-11-28 after a plate solve outlived our timeout.
+    mock_create_connection.return_value.__enter__.return_value.recv.return_value = reply
+    client = TSXClient('smudgefinder-mini', 3040)
+    assert client.capture_image() is None
+    assert client.is_stuck
+
+
+@patch('tsx_client.time.sleep')
+@patch('tsx_client.socket.create_connection')
+def test_wait_until_idle_polls_until_tsx_answers(mock_create_connection, mock_sleep):
+    recv = mock_create_connection.return_value.__enter__.return_value.recv
+    recv.side_effect = [b"NG|Another socket command is still in progress. Error = 219",
+                        b"Error: Another script is running!|No error. Error = 0.",
+                        b"14036|No error. Error = 0."]
+    client = TSXClient('smudgefinder-mini', 3040)
+    assert client.wait_until_idle(max_wait_s=60.0, poll_s=3.0) is True
+    assert recv.call_count == 3
+    assert not client.is_stuck
+
+
+@patch('tsx_client.socket.create_connection')
+def test_get_mount_state_parses_position_and_flags(mock_create_connection):
+    mock_create_connection.return_value.__enter__.return_value.recv.return_value = (
+        b'{"connected":1,"ra":23.17989,"dec":89.86538,"az":0.0054,"alt":29.12,"tracking":1,'
+        b'"raRate":0,"decRate":0,"inLimit":0,"lastSlewError":0}|No error. Error = 0.')
+    state = TSXClient('smudgefinder-mini', 3040).get_mount_state()
+    assert state.dec_deg == pytest.approx(89.86538)
+    assert state.ra_hours == pytest.approx(23.17989)
+    assert state.tracking is True and state.in_limit is False
+
+
+@patch('tsx_client.socket.create_connection')
+def test_get_mount_state_is_none_when_mount_disconnected(mock_create_connection):
+    mock_create_connection.return_value.__enter__.return_value.recv.return_value = b'{"connected":0}|No error. Error = 0.'
+    assert TSXClient('smudgefinder-mini', 3040).get_mount_state() is None
+
+
+def test_exposure_info_reads_what_the_mount_reported(tmp_path):
+    # Values from frame 00004405, 2026-11-28.
+    path = tmp_path / "frame.fit"
+    header = fits.Header()
+    header["DATE-OBS"] = "2026-11-29T05:34:20.798"
+    header["EXPTIME"] = 2.0
+    header["OBSGEO-B"] = 29.1552744366667
+    header["OBSGEO-L"] = -95.7367051916667
+    header["OBSGEO-H"] = 12.873
+    header["OBJCTRA"] = "23 10 47.607"
+    header["OBJCTDEC"] = "+89 51 55.37"
+    header["TELEHA"] = "-11 29 18.83"
+    header["BTP"] = 1
+    fits.PrimaryHDU(data=np.zeros((2, 2), dtype=np.uint16), header=header).writeto(path)
+
+    info = TSXClient('localhost', 3040).read_exposure_info(str(path))
+
+    assert info.mount_ra_hours == pytest.approx(23 + 10 / 60 + 47.607 / 3600)
+    assert info.mount_dec_deg == pytest.approx(89 + 51 / 60 + 55.37 / 3600)
+    assert info.mount_ha_hours == pytest.approx(-(11 + 29 / 60 + 18.83 / 3600))
+    assert info.beyond_pole is True

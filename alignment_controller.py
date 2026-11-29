@@ -1,10 +1,15 @@
 from PyQt6.QtCore import QThread, pyqtSignal
-from tsx_client import TSXClient
-from math_engine import MathEngine, Observation, PolarError, Site, ARCMIN_PER_RADIAN, POOR_GEOMETRY_CONDITION
+from astropy.io import fits
+from tsx_client import ExposureInfo, MountState, TSXClient
+from astap_client import AstapClient
+from frame_quality_engine import FrameQuality, FrameQualityEngine
+from math_engine import (MathEngine, Observation, PolarError, Site, ARCMIN_PER_RADIAN, MAX_JOG_ABS_DEC_DEG,
+                         MIN_AXIS_DISTANCE_DEG, POOR_GEOMETRY_CONDITION)
 from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Optional
 import logging
+import os
 import numpy as np
 import time
 
@@ -18,6 +23,10 @@ MAX_SWEEP_DEG = 90.0
 # sweep means the mount did not move as asked, and the fit cannot be trusted.
 MIN_SWEEP_FRACTION = 0.5
 
+# The mount's reported RA must change by about the commanded rotation. More
+# than this means TSX's on-sky to axis conversion went wrong.
+MAX_JOG_FRACTION = 1.5
+
 # A retry jog to clear an obstruction such as a tree branch.
 RETRY_JOG_DEG = 2.0
 
@@ -26,6 +35,7 @@ RETRY_JOG_DEG = 2.0
 class Measurement:
     observation: Observation
     vector: np.ndarray
+    exposure: Optional[ExposureInfo] = None
 
     @property
     def utc_mid(self) -> datetime:
@@ -40,16 +50,26 @@ class AlignmentController(QThread):
     graph_update_signal = pyqtSignal(float, float) # az_err, alt_err
     finished_signal = pyqtSignal()
 
-    def __init__(self, tsx_client: TSXClient, config_manager, math_engine: MathEngine):
+    def __init__(self, tsx_client: TSXClient, config_manager, math_engine: MathEngine,
+                 frame_quality_engine: Optional[FrameQualityEngine] = None,
+                 astap: Optional[AstapClient] = None):
         super().__init__()
         self.tsx = tsx_client
         self.config = config_manager
         self.math_engine = math_engine
+        self.frame_quality_engine = frame_quality_engine or FrameQualityEngine()
+        # When set, frames are solved here with ASTAP, which can be killed,
+        # instead of with TSX's Image Link, which can't.
+        self.astap = astap
+        self.last_solution: Optional[dict] = None
 
         self.running = False
         self.phase = 0
         self.site: Optional[Site] = None
-        self.start_dec = 0.0
+        self.jog_dec = 0.0  # The Dec the mount reports, which TSX uses to size Jogs
+        self.start_beyond_pole: Optional[bool] = None
+        self.last_jog_error: Optional[str] = None
+        self.last_frame_shaky = False
         self.measurements: List[Measurement] = []
         self.mount_axis: Optional[np.ndarray] = None
 
@@ -90,9 +110,31 @@ class AlignmentController(QThread):
         self.running = False
         logger.info("Stopping alignment sequence...")
 
+    def _wait_for_tsx(self) -> bool:
+        """TSX can't cancel a plate solve, so all we can do is wait for it to finish."""
+        logger.warning("TSX is still running an earlier command (usually a plate solve). Waiting for it...")
+        self.status_signal.emit("TSX is still solving the last frame (it can't be cancelled). Waiting...", True)
+        if self.tsx.wait_until_idle(should_continue=lambda: self.running):
+            return True
+        if self.running:
+            self.instruction_signal.emit("Error: TSX stopped responding. Restart TheSkyX, then Start again.", True)
+            self.running = False
+        return False
+
+    def _frame_quality(self, local_path: str) -> Optional[FrameQuality]:
+        try:
+            data = fits.getdata(local_path)
+        except (OSError, ValueError, TypeError) as e:
+            logger.warning(f"Could not load {local_path} to check star shapes: {e}")
+            return None
+        return self.frame_quality_engine.measure(data)
+
     def _capture_and_solve(self, attempt_limit=3) -> Optional[Measurement]:
+        self.last_frame_shaky = False
         for attempt in range(attempt_limit):
             if not self.running: return None
+            if self.tsx.is_stuck and not self._wait_for_tsx():
+                return None
 
             # We use the current TSX GUI settings for exposure time, binning, etc.
             fits_path = self.tsx.capture_image()
@@ -101,33 +143,117 @@ class AlignmentController(QThread):
                 time.sleep(1)
                 continue
 
-            scale_hint = self.config.get("image_scale", None)
-            solve_result = self.tsx.plate_solve(fits_path, scale_hint=scale_hint)
+            # Trailed stars can keep All Sky Image Link busy for minutes, during
+            # which TSX can't be cancelled or given any other command.
+            local_path = self.tsx.fetch_file(fits_path)
+            quality = self._frame_quality(local_path)
+            if quality is not None:
+                logger.info(f"Frame {os.path.basename(fits_path)}: {quality.describe()}")
+                if quality.is_shaky:
+                    self.last_frame_shaky = True
+                    logger.warning(f"Stars trailed or too few, not plate solving (Attempt {attempt+1}/{attempt_limit})")
+                    self.status_signal.emit("Stars trailed: waiting for the mount to settle...", True)
+                    time.sleep(1)
+                    continue
+            self.last_frame_shaky = False
+
+            solve_result = self._solve(fits_path, local_path)
             if solve_result:
-                return self._to_measurement(fits_path, solve_result)
+                self.last_solution = solve_result
+                return self._to_measurement(local_path, solve_result)
 
             logger.warning(f"Plate solve failed (Attempt {attempt+1}/{attempt_limit})")
+            if self.tsx.is_stuck:
+                # Don't move the mount while TSX may still be solving.
+                if not self._wait_for_tsx():
+                    return None
             # Fault tolerance: Rotate slightly and retry if in phase 1. Any RA
             # rotation stays on the same circle, so this does not disturb the fit.
-            if self.phase == 1 and self.site and attempt < attempt_limit - 1:
+            elif self.phase == 1 and self.site and attempt < attempt_limit - 1:
                 logger.info(f"Jogging {RETRY_JOG_DEG} degrees RA to clear potential obstruction before retry...")
-                self._rotate_ra_axis(RETRY_JOG_DEG)
+                if not self._rotate_ra_axis(RETRY_JOG_DEG):
+                    return None
             time.sleep(1)
 
         return None
 
-    def _to_measurement(self, fits_path: str, solve_result: dict) -> Optional[Measurement]:
-        exposure = self.tsx.get_exposure_info(fits_path)
+    def _solve(self, fits_path: str, local_path: str) -> Optional[dict]:
+        scale_hint = self.config.get("image_scale", None)
+        if self.astap is None:
+            return self.tsx.plate_solve(fits_path, scale_hint=scale_hint)
+
+        if self.last_solution is not None:
+            scale_hint = self.last_solution["scale"]
+        fov_deg = self._fov_deg(local_path, scale_hint)
+        # In Phase 3 the scope is within a knob turn of the last solve. Phase 1
+        # sweeps and a first frame are solved blind; the header RA/Dec come
+        # from the mount and can be 10° off when it isn't synced.
+        if self.phase == 3 and self.last_solution is not None:
+            hint = (self.last_solution["ra"] * 15.0, self.last_solution["dec"])
+            result = self.astap.plate_solve(local_path, position_hint=hint, fov_deg=fov_deg)
+            if result:
+                return result
+            logger.warning("ASTAP found nothing near the last position; trying a blind solve.")
+        return self.astap.plate_solve(local_path, fov_deg=fov_deg)
+
+    def _fov_deg(self, local_path: str, scale_arcsec: Optional[float]) -> Optional[float]:
+        """ASTAP's -fov is the image height in degrees."""
+        if not scale_arcsec:
+            return None
+        try:
+            height = int(fits.getheader(local_path)["NAXIS2"])
+        except (OSError, KeyError, ValueError, TypeError):
+            return None
+        return scale_arcsec * height / 3600.0
+
+    def _to_measurement(self, local_path: str, solve_result: dict) -> Optional[Measurement]:
+        exposure = self.tsx.read_exposure_info(local_path)
         if exposure is None:
             logger.error("Could not read the frame's time and site from its FITS header.")
             return None
 
         self.site = Site(exposure.latitude_deg, exposure.longitude_deg, exposure.elevation_m)
         observation = Observation(solve_result['ra'] * 15.0, solve_result['dec'], exposure.utc_mid)
-        return Measurement(observation, self.math_engine.observed_vector(observation, self.site))
+        return Measurement(observation, self.math_engine.observed_vector(observation, self.site), exposure)
 
     def _rotate_ra_axis(self, axis_rotation_deg: float) -> bool:
-        return self.tsx.jog_ra(self.math_engine.jog_arcmin(axis_rotation_deg, self.start_dec))
+        """Jogs, then checks with the mount's own RA that it rotated by about what was asked."""
+        self.last_jog_error = None
+        before = self.tsx.get_mount_state()
+        arcmin = self.math_engine.jog_arcmin(axis_rotation_deg, self.jog_dec)
+        if not self.tsx.jog_ra(arcmin):
+            self.last_jog_error = "Mount slew failed."
+            return False
+        after = self.tsx.get_mount_state()
+        if before is None or after is None:
+            self.last_jog_error = "Could not read the mount's position to check the slew."
+            logger.error(self.last_jog_error)
+            return False
+
+        moved_deg = ((after.ra_hours - before.ra_hours) * 15.0 + 180.0) % 360.0 - 180.0
+        logger.info(f"Jog for {axis_rotation_deg:+.2f}° of RA axis ({arcmin:+.2f}' on sky at mount Dec "
+                    f"{self.jog_dec:.4f}°): mount RA moved {moved_deg:+.3f}°; now {after.describe()}")
+        fraction = abs(moved_deg) / abs(axis_rotation_deg)
+        if not MIN_SWEEP_FRACTION <= fraction <= MAX_JOG_FRACTION:
+            self.last_jog_error = (f"Mount moved {abs(moved_deg):.1f}° of the {abs(axis_rotation_deg):.1f}° asked. "
+                                   f"Check mount limits and that it is connected and unparked.")
+            logger.error(self.last_jog_error)
+            return False
+        if after.in_limit:
+            self.last_jog_error = "The mount reports it is at a slew limit."
+            logger.error(self.last_jog_error)
+            return False
+        return True
+
+    def _check_pier_side(self, measurement: Measurement) -> bool:
+        side = measurement.exposure.beyond_pole if measurement.exposure else None
+        if side is None or self.start_beyond_pole is None or side == self.start_beyond_pole:
+            return True
+        logger.error("The mount changed pier side during the sweep (FITS BTP changed).")
+        self.instruction_signal.emit(
+            "Error: The mount flipped pier side during the sweep. Start where the RA sweep "
+            "won't cross a meridian limit.", True)
+        return False
 
     def _run_phase_1(self) -> bool:
         self.phase = 1
@@ -139,18 +265,34 @@ class AlignmentController(QThread):
                 f"Error: Sweep must be {MIN_SWEEP_DEG:.0f}-{MAX_SWEEP_DEG:.0f}°, got {sweep_deg:.1f}°.", True)
             return False
 
-        # Prove the whole chain works, and learn Dec for scaling the Jogs, before
-        # anything moves. Nothing below this point runs if capture, solve, or the
-        # FITS header fail.
+        # Prove the whole chain works, and learn the mount's Dec for scaling the
+        # Jogs, before anything moves. Nothing below this point runs if capture,
+        # solve, the FITS header, or the mount readout fail.
         self.instruction_signal.emit("Checking camera and plate solve before moving...", False)
         start = self._capture_and_solve()
         if not start:
             logger.error("Pre-flight capture/solve failed. Mount was not moved.")
             self.instruction_signal.emit("Error: Pre-flight solve failed. Mount not moved. See log.", True)
             return False
-        self.start_dec = start.observation.dec_j2000_deg
+        mount = self.tsx.get_mount_state()
+        if mount is None:
+            logger.error("Could not read the mount's position from TSX. Mount was not moved.")
+            self.instruction_signal.emit("Error: Could not read the mount's position. Mount not moved.", True)
+            return False
+        logger.info(f"Pre-flight: {self._describe(start)}; {mount.describe()}")
         logger.info(f"Site: lat {self.site.latitude_deg:.4f}°, lon {self.site.longitude_deg:.4f}°, "
                     f"elevation {self.site.elevation_m:.0f} m")
+        if not mount.tracking:
+            logger.warning("TSX reports the mount is not tracking.")
+        if abs(mount.dec_deg) > MAX_JOG_ABS_DEC_DEG:
+            message = (f"The mount reports Dec {mount.dec_deg:.1f}° (home position or close to it), so the scope "
+                       f"points along the RA axis and an RA sweep barely moves the stars. Move the Dec axis "
+                       f"until the mount reports below {MAX_JOG_ABS_DEC_DEG:.0f}°. Mount not moved.")
+            logger.error(message)
+            self.instruction_signal.emit(f"Error: {message}", True)
+            return False
+        self.jog_dec = mount.dec_deg
+        self.start_beyond_pole = start.exposure.beyond_pole if start.exposure else None
 
         # Bound the 3-point sweep around the current start position.
         half_sweep = sweep_deg / 2.0
@@ -158,7 +300,7 @@ class AlignmentController(QThread):
         self.instruction_signal.emit("Slewing to start position...", False)
         if not self._rotate_ra_axis(-half_sweep):
             logger.error("Initial slew failed. Aborting Phase 1.")
-            self.instruction_signal.emit("Error: Mount slew failed.", True)
+            self.instruction_signal.emit(f"Error: {self.last_jog_error or 'Mount slew failed.'}", True)
             return False
         time.sleep(2)
 
@@ -177,8 +319,10 @@ class AlignmentController(QThread):
                 self.instruction_signal.emit("Error: Plate solve failed. See log.", True)
                 return False
 
-            self.measurements.append(measurement)
             logger.info(f"Point {i+1} saved: {self._describe(measurement)}")
+            if not self._check_pier_side(measurement):
+                return False
+            self.measurements.append(measurement)
 
             if i < 2:
                 offset_deg = slew_offsets[i]
@@ -186,7 +330,7 @@ class AlignmentController(QThread):
                 self.instruction_signal.emit("Slewing mount...", False)
                 if not self._rotate_ra_axis(offset_deg):
                     logger.error("Slew failed. Aborting Phase 1.")
-                    self.instruction_signal.emit("Error: Mount slew failed.", True)
+                    self.instruction_signal.emit(f"Error: {self.last_jog_error or 'Mount slew failed.'}", True)
                     return False
                 time.sleep(2)
 
@@ -194,8 +338,11 @@ class AlignmentController(QThread):
 
     def _describe(self, measurement: Measurement) -> str:
         observation = measurement.observation
-        return (f"RA {observation.ra_j2000_deg:.6f}°, Dec {observation.dec_j2000_deg:.6f}° (J2000), "
+        text = (f"RA {observation.ra_j2000_deg:.6f}°, Dec {observation.dec_j2000_deg:.6f}° (J2000), "
                 f"UTC {observation.utc_mid.isoformat()}")
+        if measurement.exposure is not None:
+            text += f", {measurement.exposure.describe_mount()}"
+        return text
 
     def _run_phase_2(self) -> bool:
         self.phase = 2
@@ -209,10 +356,24 @@ class AlignmentController(QThread):
 
         commanded = float(self.config.get("sweep_deg", DEFAULT_SWEEP_DEG))
         swept = self.math_engine.swept_angle_deg(vectors, self.mount_axis)
-        logger.info(f"Measured RA axis sweep: {swept:.2f} degrees (commanded {commanded:.2f}).")
-        if swept < commanded * MIN_SWEEP_FRACTION:
-            logger.error(f"Mount swept only {swept:.2f} of {commanded:.2f} degrees. The fit is not usable.")
-            self.instruction_signal.emit(f"Error: Mount swept only {swept:.1f}° of {commanded:.1f}°.", True)
+        steps = self.math_engine.step_angles_deg(vectors, self.mount_axis)
+        distance = min(self.math_engine.axis_distance_deg(v, self.mount_axis) for v in vectors)
+        logger.info(f"Measured RA axis sweep: {swept:.2f} degrees (commanded {commanded:.2f}); steps "
+                    f"{steps[0]:.2f} and {steps[1]:.2f} (commanded {commanded:.2f} and {commanded / 2:.2f}); "
+                    f"scope {distance:.2f}° from the fitted axis.")
+
+        # Every step must have happened. One missing step leaves two points on
+        # top of each other and the fitted axis can be tens of arcminutes off.
+        for got, wanted in zip(steps, (commanded, commanded / 2.0)):
+            if got < wanted * MIN_SWEEP_FRACTION:
+                logger.error(f"Mount swept only {got:.2f} of {wanted:.2f} degrees. The fit is not usable.")
+                self.instruction_signal.emit(f"Error: Mount swept only {got:.1f}° of {wanted:.1f}°.", True)
+                return False
+        if distance < MIN_AXIS_DISTANCE_DEG:
+            logger.error(f"Scope is only {distance:.2f}° from the fitted axis. The fit is not usable.")
+            self.instruction_signal.emit(
+                f"Error: The scope points only {distance:.1f}° from the RA axis. Move the Dec axis at least "
+                f"{MIN_AXIS_DISTANCE_DEG:.0f}° (more is better) away from home and start again.", True)
             return False
 
         error = self.math_engine.polar_error(self.mount_axis, self.site)
@@ -234,8 +395,11 @@ class AlignmentController(QThread):
             self.status_signal.emit("Capturing & Solving...", False)
             measurement = self._capture_and_solve(attempt_limit=1)
             if not measurement:
-                logger.warning("Phase 3 update missed due to capture/solve failure.")
-                self.status_signal.emit("Solve failed (shake/clouds). Retrying...", True)
+                if self.last_frame_shaky:
+                    logger.info("Phase 3 update skipped: stars trailed.")
+                else:
+                    logger.warning("Phase 3 update missed due to capture/solve failure.")
+                    self.status_signal.emit("Solve failed (shake/clouds). Retrying...", True)
                 time.sleep(2)
                 continue
 
@@ -263,8 +427,8 @@ class AlignmentController(QThread):
         elapsed = (measurement.utc_mid - reference.utc_mid).total_seconds()
         predicted = self.math_engine.tracked_vector(reference.vector, self.mount_axis, elapsed)
         alt_rad, az_rad, condition = self.math_engine.knob_rotation(predicted, measurement.vector, self.site)
-        logger.debug(f"Knob rotation since fit: alt {alt_rad * ARCMIN_PER_RADIAN:+.2f}', "
-                     f"az {az_rad * ARCMIN_PER_RADIAN:+.2f}'")
+        logger.info(f"Knob rotation since fit: alt {alt_rad * ARCMIN_PER_RADIAN:+.2f}', "
+                    f"az {az_rad * ARCMIN_PER_RADIAN:+.2f}' over {elapsed:.0f} s")
         adjusted_axis = self.math_engine.apply_knob_rotation(self.mount_axis, alt_rad, az_rad, self.site)
         return self.math_engine.polar_error(adjusted_axis, self.site), condition
 
