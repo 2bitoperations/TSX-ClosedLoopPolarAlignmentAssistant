@@ -432,6 +432,53 @@ out;
         logger.error(f"Failed to parse tracking response: {response}")
         return False
 
+    def get_focuser_position(self) -> Optional[float]:
+        """The focuser position TSX reports, or None if no focuser is connected."""
+        script = '''
+var c = ccdsoftCamera;
+var out = JSON.stringify(c.focIsConnected ? {"connected": 1, "position": c.focPosition} : {"connected": 0});
+out;
+'''
+        response = self._send_script(script)
+        if not response:
+            return None
+        try:
+            data = json.loads(response[response.find('{'):response.rfind('}') + 1])
+        except ValueError:
+            logger.error(f"Failed to parse focuser response: {response}")
+            return None
+        if not data.get("connected"):
+            logger.error("TSX reports no focuser connected.")
+            return None
+        return float(data["position"])
+
+    def move_focuser_to(self, target: int) -> Optional[float]:
+        """Moves the focuser to an absolute position with TSX's relative In/Out moves; returns where it ended."""
+        script = f'''
+var c = ccdsoftCamera;
+try {{
+    var delta = {int(target)} - c.focPosition;
+    if (delta > 0) c.focMoveOut(delta);
+    if (delta < 0) c.focMoveIn(-delta);
+    var out = JSON.stringify({{"success": true, "position": c.focPosition}});
+}} catch (e) {{
+    var out = JSON.stringify({{"success": false, "error": e.message}});
+}}
+out;
+'''
+        response = self._send_script(script, timeout_override=120.0)
+        if not response:
+            return None
+        try:
+            data = json.loads(response[response.find('{'):response.rfind('}') + 1])
+        except ValueError:
+            logger.error(f"Failed to parse focuser move response: {response}")
+            return None
+        if not data.get("success"):
+            logger.error(f"TSX focuser move failed: {data.get('error')}")
+            return None
+        return float(data["position"])
+
     def get_exposure_info(self, fits_path: str) -> Optional[ExposureInfo]:
         """Reads when and where a frame was taken from its FITS header."""
         return self.read_exposure_info(self.fetch_file(fits_path))

@@ -190,3 +190,18 @@ def test_exposure_info_reads_what_the_mount_reported(tmp_path):
     assert info.mount_dec_deg == pytest.approx(89 + 51 / 60 + 55.37 / 3600)
     assert info.mount_ha_hours == pytest.approx(-(11 + 29 / 60 + 18.83 / 3600))
     assert info.beyond_pole is True
+
+
+@patch('tsx_client.socket.create_connection')
+def test_move_focuser_sends_absolute_target_and_returns_position(mock_create_connection):
+    sock = mock_create_connection.return_value.__enter__.return_value
+    sock.recv.return_value = b'{"success":true,"position":31150}|No error. Error = 0.'
+    assert TSXClient('smudgefinder-mini', 3040).move_focuser_to(31150) == 31150.0
+    sent = sock.sendall.call_args[0][0].decode()
+    assert "var delta = 31150 - c.focPosition;" in sent and "c.focMoveOut(delta)" in sent
+
+
+@patch('tsx_client.socket.create_connection')
+def test_focuser_position_is_none_without_a_focuser(mock_create_connection):
+    mock_create_connection.return_value.__enter__.return_value.recv.return_value = b'{"connected":0}|No error. Error = 0.'
+    assert TSXClient('smudgefinder-mini', 3040).get_focuser_position() is None

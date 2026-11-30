@@ -130,5 +130,28 @@ Settings are saved in `config.json` (`astap_path`, `astap_db_dir`). Clear a fiel
 
 The site's latitude, longitude, and elevation come from each frame's FITS header, so keep them correct in TSX. The log records the on-sky values for comparison with TPoint.
 
+## Backfocus (corrector spacing) and tilt
+
+The **Backfocus** tab measures whether a reducer/corrector, such as the Starizona SCT corrector on a C9.25, sits at the right distance from the sensor. It works the same way as the Aberration Inspector in [Hocus Focus](https://github.com/ghilios/hocus-focus) and KStars.
+
+**How it works:**
+1. The focuser steps through focus. At each position the app takes a frame with your TSX camera settings and measures star HFR in a 3×3 grid of regions.
+2. A hyperbola fitted to each region's V-curve gives the position where that region is sharpest. With the spacing wrong, the corrector leaves the field curved, so the corners come to focus at a different position than the center. That difference is the backfocus error. A difference between left and right, or top and bottom, is tilt.
+3. Every move ends going outward (the first after an approach from below), so focuser backlash is taken up the same way each time. Afterwards the focuser parks at the center's best focus.
+
+**Microns per step.** An SCT focuser that moves the primary mirror has no fixed microns per step, so the app measures it from the V-curve. Far from focus, a star is an annular blur disk of radius defocus/(2N). Its HFR slope therefore gives image-plane microns per step, from the focal ratio and central obstruction you enter. You can also type in a known value instead.
+
+**Finding the right spacing.** Enter the spacing you measured with calipers in **Current spacing** before each sweep. Then change the spacing (1–2 mm is plenty) and sweep again. With runs at two or more spacings, the app fits the error against spacing and reports the spacing where the error is zero. That answer doesn't depend on microns per step or on which way your focuser counts. Within one run, the TOWARDS/AWAY wording follows Hocus Focus and KStars, and assumes a higher focuser position moves focus outward (there's a checkbox if yours doesn't).
+
+Design notes, the math, what has been verified and the open items are in [BACKFOCUS_NOTES.md](BACKFOCUS_NOTES.md).
+
+**Tips:**
+- Focus roughly first, using the Focusing Tools tab.
+- Choose a step size so that the ends of the sweep blur stars to about 3× their focused size, in the corners too. 11 points is a good default.
+- Bin 1×1 or 2×2 in TSX, so focused stars span several pixels.
+- Expose long enough to get at least a handful of stars in every corner. A field away from the Milky Way may need 5–10 s.
+- The critical focus zone is ±2.44·N²·0.55 µm: ±53 µm at f/6.3 (the 2026-11-28 plate solves give 1470 mm on 235 mm of aperture).
+- **Analyze Folder…** re-measures the frames of an earlier sweep. TSX's own @Focus frames also work, as long as each has `FOCPOS` in its header.
+
 ## Testing
 `uv run pytest` is safe to run. `test_tsx_client_live.py` slews a real mount, so it only runs with `TSX_LIVE_TESTS=1` set.

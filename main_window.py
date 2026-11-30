@@ -12,6 +12,7 @@ from math_engine import MathEngine
 from calibration_wizard import CalibrationWizard
 from astap_client import AstapClient, find_astap
 from astap_dialog import AstapDialog
+from backfocus_window import BackfocusWindow
 from focus_engine import FocusEngine
 from focus_controller import FocusController
 
@@ -55,6 +56,8 @@ class MainWindow(QMainWindow):
         
         self.init_pa_tab()
         self.init_focus_tab()
+        self.backfocus_tab = BackfocusWindow(self.tsx_client, self.config_manager)
+        self.tabs.addTab(self.backfocus_tab, "Backfocus")
         
     def init_pa_tab(self):
         self.pa_tab = QWidget()
