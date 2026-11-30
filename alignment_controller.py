@@ -282,7 +282,7 @@ class AlignmentController(QThread):
         logger.info(f"Pre-flight: {self._describe(start)}; {mount.describe()}")
         logger.info(f"Site: lat {self.site.latitude_deg:.4f}°, lon {self.site.longitude_deg:.4f}°, "
                     f"elevation {self.site.elevation_m:.0f} m")
-        if not mount.tracking:
+        if mount.tracking is False:
             logger.warning("TSX reports the mount is not tracking.")
         if abs(mount.dec_deg) > MAX_JOG_ABS_DEC_DEG:
             message = (f"The mount reports Dec {mount.dec_deg:.1f}° (home position or close to it), so the scope "

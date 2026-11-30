@@ -142,6 +142,28 @@ def test_get_mount_state_parses_position_and_flags(mock_create_connection):
 
 
 @patch('tsx_client.socket.create_connection')
+def test_get_mount_state_tolerates_driver_without_limit_flag(mock_create_connection):
+    # Seen live: IsInLimit throws "command failed. Error = 206" on this mount's driver.
+    mock_create_connection.return_value.__enter__.return_value.recv.return_value = (
+        b'{"connected":true,"ra":17.6,"dec":77.18,"az":1.0,"alt":30.0,"tracking":true,"raRate":0,'
+        b'"decRate":0,"inLimit":null,"missing":"inLimit: command failed. Error = 206.; ",'
+        b'"lastSlewError":0}|No error. Error = 0.')
+    state = TSXClient('smudgefinder-mini', 3040).get_mount_state()
+    assert state.dec_deg == pytest.approx(77.18)
+    assert state.in_limit is None and state.tracking is True
+    assert "in limit n/a" in state.describe()
+
+
+@patch('tsx_client.socket.create_connection')
+def test_get_mount_state_script_guards_every_optional_property(mock_create_connection):
+    conn = mock_create_connection.return_value.__enter__.return_value
+    conn.recv.return_value = b'{"connected":false}|No error. Error = 0.'
+    TSXClient('smudgefinder-mini', 3040).get_mount_state()
+    script = conn.sendall.call_args[0][0].decode()
+    assert 'opt("inLimit"' in script and "catch (e)" in script
+
+
+@patch('tsx_client.socket.create_connection')
 def test_get_mount_state_is_none_when_mount_disconnected(mock_create_connection):
     mock_create_connection.return_value.__enter__.return_value.recv.return_value = b'{"connected":0}|No error. Error = 0.'
     assert TSXClient('smudgefinder-mini', 3040).get_mount_state() is None

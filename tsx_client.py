@@ -62,19 +62,27 @@ class MountState:
     """The mount as TSX reports it: encoder/sync coordinates, not the plate solve."""
     ra_hours: float
     dec_deg: float
-    az_deg: float
-    alt_deg: float
-    tracking: bool
-    ra_rate: float  # TSX's offset from sidereal, arcsec/s; 0 means sidereal
-    dec_rate: float
-    in_limit: bool
-    last_slew_error: int
+    # Everything below is None when the mount driver doesn't support it
+    # (e.g. IsInLimit fails with Error = 206 on some drivers).
+    az_deg: Optional[float] = None
+    alt_deg: Optional[float] = None
+    tracking: Optional[bool] = None
+    ra_rate: Optional[float] = None  # TSX's offset from sidereal, arcsec/s; 0 means sidereal
+    dec_rate: Optional[float] = None
+    in_limit: Optional[bool] = None
+    last_slew_error: Optional[int] = None
 
     def describe(self) -> str:
-        return (f"mount RA {self.ra_hours:.5f}h, Dec {self.dec_deg:.4f}°, Az {self.az_deg:.3f}°, "
-                f"Alt {self.alt_deg:.3f}°, tracking {int(self.tracking)} "
-                f"(rate offsets RA {self.ra_rate:+.4f}, Dec {self.dec_rate:+.4f}), "
-                f"in limit {int(self.in_limit)}, last slew error {self.last_slew_error}")
+        def fmt(value, spec="", unit=""):
+            if value is None:
+                return "n/a"
+            if isinstance(value, bool):
+                return str(int(value))
+            return f"{value:{spec}}{unit}"
+        return (f"mount RA {self.ra_hours:.5f}h, Dec {self.dec_deg:.4f}°, Az {fmt(self.az_deg, '.3f', '°')}, "
+                f"Alt {fmt(self.alt_deg, '.3f', '°')}, tracking {fmt(self.tracking)} "
+                f"(rate offsets RA {fmt(self.ra_rate, '+.4f')}, Dec {fmt(self.dec_rate, '+.4f')}), "
+                f"in limit {fmt(self.in_limit)}, last slew error {fmt(self.last_slew_error)}")
 
 
 class TSXClient:
@@ -112,7 +120,8 @@ class TSXClient:
                     return None
                 return response
         except socket.timeout:
-            logger.error(f"Timeout while communicating with TSX at {self.host}:{self.port}")
+            logger.error(f"Timeout while communicating with TSX at {self.host}:{self.port}. "
+                         "If TSX's Script Debugger window is open, a script error stopped it; close it.")
             self.last_failure = "timeout"
             return None
         except ConnectionRefusedError:
@@ -150,14 +159,28 @@ class TSXClient:
 
     def get_mount_state(self) -> Optional[MountState]:
         """Reads the mount's reported position, tracking and limit flags. Never connects the mount."""
+        # Every call is guarded: an uncaught exception opens TSX's Script
+        # Debugger, which blocks the TCP server until someone closes it.
         script = '''
 var t = sky6RASCOMTele;
-var o = {"connected": t.IsConnected};
-if (t.IsConnected) {
-    t.GetRaDec(); o.ra = t.dRa; o.dec = t.dDec;
-    t.GetAzAlt(); o.az = t.dAz; o.alt = t.dAlt;
-    o.tracking = t.IsTracking; o.raRate = t.dRaTrackingRate; o.decRate = t.dDecTrackingRate;
-    o.inLimit = t.IsInLimit; o.lastSlewError = t.LastSlewError;
+var o = {};
+function opt(name, fn) {
+    try { o[name] = fn(); }
+    catch (e) { o[name] = null; o.missing = (o.missing || "") + name + ": " + e.message + "; "; }
+}
+try {
+    o.connected = t.IsConnected;
+    if (o.connected) {
+        t.GetRaDec(); o.ra = t.dRa; o.dec = t.dDec;
+        opt("az", function () { t.GetAzAlt(); o.alt = t.dAlt; return t.dAz; });
+        opt("tracking", function () { return t.IsTracking; });
+        opt("raRate", function () { return t.dRaTrackingRate; });
+        opt("decRate", function () { return t.dDecTrackingRate; });
+        opt("inLimit", function () { return t.IsInLimit; });
+        opt("lastSlewError", function () { return t.LastSlewError; });
+    }
+} catch (e) {
+    o.error = e.message;
 }
 JSON.stringify(o);
 '''
@@ -166,12 +189,23 @@ JSON.stringify(o);
             return None
         try:
             data = json.loads(response[response.find('{'):response.rfind('}') + 1])
+            if data.get("error"):
+                logger.error(f"TSX could not read the mount position: {data['error']}")
+                return None
             if not data.get("connected"):
                 logger.error("TSX reports the mount is not connected.")
                 return None
-            return MountState(float(data["ra"]), float(data["dec"]), float(data["az"]), float(data["alt"]),
-                              bool(data["tracking"]), float(data["raRate"]), float(data["decRate"]),
-                              bool(data["inLimit"]), int(data["lastSlewError"]))
+            if data.get("missing"):
+                logger.debug(f"Mount driver lacks some optional properties: {data['missing']}")
+
+            def opt(key, cast):
+                value = data.get(key)
+                return None if value is None else cast(value)
+            return MountState(float(data["ra"]), float(data["dec"]),
+                              az_deg=opt("az", float), alt_deg=opt("alt", float),
+                              tracking=opt("tracking", bool), ra_rate=opt("raRate", float),
+                              dec_rate=opt("decRate", float), in_limit=opt("inLimit", bool),
+                              last_slew_error=opt("lastSlewError", int))
         except (ValueError, KeyError, TypeError) as e:
             logger.error(f"Failed to parse mount state response {response!r}: {e}")
             return None
@@ -193,9 +227,9 @@ out;
         """Commands TSX to take an image using current TSX GUI settings and returns the saved file path."""
         script = f'''
 var cam = ccdsoftCamera;
-cam.Asynchronous = 0;
-cam.AutoSaveOn = 1;
 try {{
+    cam.Asynchronous = 0;
+    cam.AutoSaveOn = 1;
     cam.TakeImage();
     var out = JSON.stringify({{"success": true, "path": cam.LastImageFileName}});
 }} catch (e) {{
@@ -284,9 +318,9 @@ out;
         scale_js = f"il.scale = {scale_hint};\n    il.unknownScale = 0;" if scale_hint else "il.unknownScale = 1;"
         script = f'''
 var il = ImageLink;
-il.pathToFITS = "{fits_path_escaped}";
-{scale_js}
 try {{
+    il.pathToFITS = "{fits_path_escaped}";
+    {scale_js}
     il.execute();
     var res = ImageLinkResults;
     if (res.succeeded) {{
@@ -333,9 +367,9 @@ out;
 
         script = f'''
 var tel = sky6RASCOMTele;
-tel.Connect();
-tel.Asynchronous = 0;
 try {{
+    tel.Connect();
+    tel.Asynchronous = 0;
     tel.Jog({amount}, "{direction}");
     var out = JSON.stringify({{"success": true}});
 }} catch(e) {{
@@ -368,8 +402,8 @@ out;
         track_val = 1 if enable else 0
         script = f'''
 var tel = sky6RASCOMTele;
-tel.Connect();
 try {{
+    tel.Connect();
     tel.SetTracking({track_val}, 1, 0.0, 0.0);
     var out = JSON.stringify({{"success": true}});
 }} catch(e) {{
