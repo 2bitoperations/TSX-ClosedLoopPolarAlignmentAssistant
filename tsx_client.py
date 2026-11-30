@@ -436,7 +436,11 @@ out;
         """The focuser position TSX reports, or None if no focuser is connected."""
         script = '''
 var c = ccdsoftCamera;
-var out = JSON.stringify(c.focIsConnected ? {"connected": 1, "position": c.focPosition} : {"connected": 0});
+try {
+    var out = JSON.stringify(c.focIsConnected ? {"connected": 1, "position": c.focPosition} : {"connected": 0});
+} catch (e) {
+    var out = JSON.stringify({"connected": 0, "error": e.message});
+}
 out;
 '''
         response = self._send_script(script)
@@ -446,6 +450,9 @@ out;
             data = json.loads(response[response.find('{'):response.rfind('}') + 1])
         except ValueError:
             logger.error(f"Failed to parse focuser response: {response}")
+            return None
+        if data.get("error"):
+            logger.error(f"TSX focuser query failed: {data['error']}")
             return None
         if not data.get("connected"):
             logger.error("TSX reports no focuser connected.")

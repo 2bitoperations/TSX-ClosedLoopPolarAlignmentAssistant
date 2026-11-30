@@ -205,3 +205,16 @@ def test_move_focuser_sends_absolute_target_and_returns_position(mock_create_con
 def test_focuser_position_is_none_without_a_focuser(mock_create_connection):
     mock_create_connection.return_value.__enter__.return_value.recv.return_value = b'{"connected":0}|No error. Error = 0.'
     assert TSXClient('smudgefinder-mini', 3040).get_focuser_position() is None
+
+
+@patch('tsx_client.socket.create_connection')
+def test_focuser_scripts_catch_errors(mock_create_connection):
+    # An uncaught script exception opens TSX's Script Debugger and freezes the TCP server.
+    conn = mock_create_connection.return_value.__enter__.return_value
+    conn.recv.return_value = b'{"connected":0,"error":"Error = 206."}|No error. Error = 0.'
+    client = TSXClient('smudgefinder-mini', 3040)
+    assert client.get_focuser_position() is None
+    assert "catch (e)" in conn.sendall.call_args[0][0].decode()
+    conn.recv.return_value = b'{"success":false,"error":"Error = 206."}|No error. Error = 0.'
+    assert client.move_focuser_to(100) is None
+    assert "catch (e)" in conn.sendall.call_args[0][0].decode()
