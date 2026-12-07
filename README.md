@@ -155,7 +155,7 @@ The **Backfocus** tab measures whether a reducer/corrector, such as the Starizon
 **How it works:**
 1. The focuser steps through focus. At each position the app takes a frame with your TSX camera settings and measures star HFR in a 3×3 grid of regions.
 2. A hyperbola fitted to each region's V-curve gives the position where that region is sharpest. With the spacing wrong, the corrector leaves the field curved, so the corners come to focus at a different position than the center. That difference is the backfocus error. A difference between left and right, or top and bottom, is tilt.
-3. Every move ends going outward (the first after an approach from below), so focuser backlash is taken up the same way each time. Afterwards the focuser parks at the center's best focus.
+3. Every move ends going outward (the first after an approach from below), so focuser backlash is taken up the same way each time. Afterwards the focuser returns to where it started, approached the same way. The center's best focus is logged.
 
 **Microns per step.** An SCT focuser that moves the primary mirror has no fixed microns per step, so the app measures it from the V-curve. Far from focus, a star is an annular blur disk of radius defocus/(2N). Its HFR slope therefore gives image-plane microns per step, from the focal ratio and central obstruction you enter. You can also type in a known value instead.
 

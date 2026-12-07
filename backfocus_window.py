@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from typing import Dict, List
 
@@ -15,6 +16,9 @@ from backfocus_engine import (CENTER, CORNERS, TILE_NAMES, BackfocusEngine, Back
 
 TILE_COLORS = ["#e53935", "#888888", "#43a047", "#888888", "#ffffff", "#888888", "#fb8c00", "#888888", "#1e88e5"]
 SHOWN_TILES = (CENTER,) + CORNERS
+SPACING_NOT_SET = -100.0  # The spin box's minimum, shown as "not set"
+
+logger = logging.getLogger(__name__)
 
 
 class BackfocusWindow(QWidget):
@@ -41,11 +45,11 @@ class BackfocusWindow(QWidget):
         settings = QGroupBox("Sweep and optics")
         form = QFormLayout(settings)
 
-        self.step_spin = self._int_spin(1, 100000, self.config.get("backfocus_step", 50))
+        self.step_spin = self._int_spin(1, 100000, self.config.get("backfocus_step", 18))
         self.step_spin.setToolTip("Focuser steps between frames. The ends of the sweep should be clearly out of "
                                   "focus (stars ~3x their focused size) in every corner.")
         form.addRow("Step (focuser steps):", self.step_spin)
-        self.points_spin = self._int_spin(5, 41, self.config.get("backfocus_points", 11))
+        self.points_spin = self._int_spin(5, 41, self.config.get("backfocus_points", 15))
         form.addRow("Points:", self.points_spin)
 
         self.focal_ratio_spin = self._double_spin(1.0, 40.0, 2, self.config.get("focal_ratio", 6.3))
@@ -64,8 +68,13 @@ class BackfocusWindow(QWidget):
         self.outward_check.setToolTip("Only sets the TOWARDS/AWAY wording for a single run. The spacing fit "
                                       "below doesn't depend on it.")
         form.addRow(self.outward_check)
-        self.spacing_spin = self._double_spin(0.0, 500.0, 2, self.config.get("current_spacing_mm", 0.0))
-        self.spacing_spin.setToolTip("The corrector-to-sensor spacing for this run, as you measured it. Runs at two "
+        stored = self.config.get("current_spacing_mm")
+        self.spacing_spin = self._double_spin(SPACING_NOT_SET, 500.0, 2,
+                                              SPACING_NOT_SET if stored is None else stored)
+        self.spacing_spin.setSpecialValueText("not set")
+        self.spacing_spin.setToolTip("The corrector-to-sensor spacing for this run. Only differences between runs "
+                                     "matter, so a relative value works (0 = today's base, 10 = a 10 mm spacer "
+                                     "added). Set to the bottom of the range ('not set') to skip the history. Runs at two "
                                      "or more spacings give the spacing with zero backfocus error. 0 = don't record.")
         form.addRow("Current spacing (mm):", self.spacing_spin)
         left_layout.addWidget(settings)
@@ -148,11 +157,15 @@ class BackfocusWindow(QWidget):
         self.config.set("central_obstruction", self.obstruction_spin.value())
         self.config.set("microns_per_step", self.mps_spin.value())
         self.config.set("focuser_increases_outward", self.outward_check.isChecked())
-        self.config.set("current_spacing_mm", self.spacing_spin.value())
+        self.config.set("current_spacing_mm", self._spacing())
         return OpticsSettings(focal_ratio=self.focal_ratio_spin.value(),
                               central_obstruction=self.obstruction_spin.value(),
                               microns_per_step=self.mps_spin.value() or None,
                               focuser_increases_outward=self.outward_check.isChecked())
+
+    def _spacing(self):
+        value = self.spacing_spin.value()
+        return None if value <= SPACING_NOT_SET else value
 
     # --- Runs ---
     def _start(self, controller: BackfocusController):
@@ -173,7 +186,8 @@ class BackfocusWindow(QWidget):
             return
         self.result_label.setText("Sweeping…")
         self._start(BackfocusController(self.tsx, self.engine, self._optics(),
-                                        step=self.step_spin.value(), points=self.points_spin.value()))
+                                        step=self.step_spin.value(), points=self.points_spin.value(),
+                                        spacing_mm=self._spacing()))
 
     def analyze_folder(self):
         if self.controller and self.controller.isRunning():
@@ -182,7 +196,8 @@ class BackfocusWindow(QWidget):
                                                 "FITS (*.fit *.fits *.fts)")
         if files:
             self.result_label.setText(f"Analyzing {len(files)} frames…")
-            self._start(BackfocusController(None, self.engine, self._optics(), files=files))
+            self._start(BackfocusController(None, self.engine, self._optics(), files=files,
+                                            spacing_mm=self._spacing()))
 
     def stop(self):
         if self.controller:
@@ -216,14 +231,23 @@ class BackfocusWindow(QWidget):
         self._record(result)
 
     def _record(self, result: BackfocusResult):
-        spacing = self.spacing_spin.value()
-        if spacing <= 0:
+        spacing = self._spacing()
+        if spacing is None:
             return
         runs = list(self.config.get("backfocus_runs", []))
         runs.append({"when": datetime.now().isoformat(timespec="seconds"), "spacing_mm": spacing,
                      "delta_steps": result.delta_steps, "delta_microns": result.delta_microns})
         self.config.set("backfocus_runs", runs)
+        logger.info(f"Recorded run {len(runs)} in the spacing history: {spacing:.2f} mm, "
+                    f"{result.delta_steps:+.1f} steps")
         self._refresh_history()
+        fit = self.engine.optimal_spacing(runs)
+        if fit is not None:
+            logger.info(f"Spacing fit over {fit.runs} runs: best {fit.optimal_spacing_mm:.2f} mm, "
+                        f"{fit.error_per_mm:+.1f} {fit.units} per mm; runs "
+                        + "; ".join(f"{r['spacing_mm']:.2f} mm {r['delta_steps']:+.1f} steps"
+                                    + ("" if r.get("delta_microns") is None else f" / {r['delta_microns']:+.0f} µm")
+                                    for r in runs))
 
     def clear_history(self):
         self.config.set("backfocus_runs", [])
@@ -246,4 +270,4 @@ class BackfocusWindow(QWidget):
             cfz = critical_focus_zone_microns(self.focal_ratio_spin.value())
             self.spacing_label.setText(
                 f"Best spacing: {fit.optimal_spacing_mm:.2f} mm (from {fit.runs} runs; the error changes "
-                f"{abs(fit.steps_per_mm):.1f} focuser steps per mm). The critical focus zone is ±{cfz:.0f} µm.")
+                f"{abs(fit.error_per_mm):.1f} {fit.units} per mm). The critical focus zone is ±{cfz:.0f} µm.")

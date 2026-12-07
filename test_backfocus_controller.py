@@ -48,22 +48,24 @@ def run(controller):
     return results[0] if results else None
 
 
-def test_sweep_measures_curvature_and_parks_at_best_focus(tmp_path):
+def test_sweep_measures_curvature_and_returns_to_the_start(tmp_path):
     camera = SimulatedFocuserCamera(tmp_path, synth.field(curvature_steps=120.0))
-    controller = BackfocusController(camera, BackfocusEngine(), synth.OPTICS, step=30, points=11)
+    controller = BackfocusController(camera, BackfocusEngine(), synth.OPTICS, step=30, points=11,
+                                     frames_dir=str(tmp_path / "kept"))
     result = run(controller)
     assert result.delta_steps == pytest.approx(synth.expected_corner_delta(120.0), abs=2.0)
     assert camera.frames == 11
     # Every sweep move is outward, after one backlash-taking approach from below.
     sweep = camera.moves[1:12]
     assert camera.moves[0] < sweep[0] and all(b > a for a, b in zip(sweep, sweep[1:]))
-    assert camera.position == pytest.approx(round(result.fits[4].best_position))
+    assert camera.position == 1000
     assert camera.moves[-2] < camera.moves[-1]
 
 
 def test_stopping_returns_the_focuser_to_its_start(tmp_path):
     camera = SimulatedFocuserCamera(tmp_path, synth.field())
-    controller = BackfocusController(camera, BackfocusEngine(), synth.OPTICS, step=30, points=11)
+    controller = BackfocusController(camera, BackfocusEngine(), synth.OPTICS, step=30, points=11,
+                                     frames_dir=str(tmp_path / "kept"))
     controller.point_signal.connect(lambda frame: controller.stop() if len(controller.frames) == 3 else None)
     assert run(controller) is None
     assert camera.position == 1000
@@ -71,7 +73,33 @@ def test_stopping_returns_the_focuser_to_its_start(tmp_path):
 
 def test_folder_analysis_matches_a_live_sweep(tmp_path):
     camera = SimulatedFocuserCamera(tmp_path, synth.field(curvature_steps=120.0))
-    live = run(BackfocusController(camera, BackfocusEngine(), synth.OPTICS, step=30, points=11))
+    live = run(BackfocusController(camera, BackfocusEngine(), synth.OPTICS, step=30, points=11,
+                                     frames_dir=str(tmp_path / "kept")))
     files = sorted(str(p) for p in tmp_path.glob("frame-*.fit"))[::-1]  # Order must not matter
     replay = run(BackfocusController(None, BackfocusEngine(), synth.OPTICS, files=files))
     assert replay.delta_steps == pytest.approx(live.delta_steps, abs=1e-6)
+
+
+def test_sweep_frames_are_kept_in_a_folder_named_for_the_spacing(tmp_path):
+    camera = SimulatedFocuserCamera(tmp_path, synth.field(curvature_steps=120.0))
+    controller = BackfocusController(camera, BackfocusEngine(), synth.OPTICS, step=30, points=11,
+                                     spacing_mm=90.6, frames_dir=str(tmp_path / "kept"))
+    messages = []
+    controller.log_signal.connect(messages.append)
+    run(controller)
+    assert controller.run_dir.endswith("_90.60mm")
+    assert len(list((tmp_path / "kept").glob("*/frame-*.fit"))) == 11
+    assert any(m.startswith("Settings: spacing 90.60 mm") for m in messages)
+    assert any(m.startswith("Run summary: spacing 90.60 mm") for m in messages)
+
+
+def test_a_sweep_that_stops_at_the_corners_focus_is_flagged(tmp_path):
+    # Start well below focus so the corners' best focus lands at the top end of the sweep.
+    camera = SimulatedFocuserCamera(tmp_path, synth.field(curvature_steps=120.0), position=980)
+    controller = BackfocusController(camera, BackfocusEngine(), synth.OPTICS, step=20, points=9,
+                                     spacing_mm=0.0, frames_dir=str(tmp_path / "kept"))
+    messages = []
+    controller.log_signal.connect(messages.append)
+    run(controller)
+    assert any(m.startswith("Unreliable:") for m in messages)
+    assert controller.run_dir.endswith("_0.00mm")  # 0 is a real spacing, not "not set"
