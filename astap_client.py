@@ -36,11 +36,13 @@ EXECUTABLE_PATHS = [
     "/usr/bin/astap_cli",
     "/usr/bin/astap",
 ]
-# Where the official database packages install: macOS, Linux, and Linux's fallback.
-DATABASE_DIRS = ["/usr/local/opt/astap", "/opt/astap", "/usr/share/astap/data"]
+# The observatory's shared squashfs volume (one folder per database), then where
+# the official database packages install: macOS, Linux, and Linux's fallback.
+DATABASE_DIRS = ["/srv/astap-databases/d50", "/usr/local/opt/astap", "/opt/astap", "/usr/share/astap/data"]
 
-# Star database files end in .1476 (D80/D50/D20/D05/V50) or .290 (G05/W08 wide fields).
-DATABASE_PATTERNS = ["*.1476", "*.290"]
+# Star database files end in .1476 (D80/D50/D20/D05/V50), .290 (G05/V05 wide fields)
+# or .001 (W08, very wide fields).
+DATABASE_PATTERNS = ["*.1476", "*.290", "*.001"]
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@ from alignment_controller import AlignmentController, DEFAULT_SWEEP_DEG, MIN_SWE
 from math_engine import MathEngine
 from calibration_wizard import CalibrationWizard
 from astap_client import AstapClient, find_astap
+from astrometry_client import AstrometryClient, find_astrometry
 from astap_dialog import AstapDialog
 from backfocus_window import BackfocusWindow
 from focus_engine import FocusEngine
@@ -113,7 +114,7 @@ class MainWindow(QMainWindow):
         
         pa_layout.addLayout(control_layout)
 
-        # Plate solver: ASTAP when found, TSX Image Link otherwise
+        # Plate solver: config's plate_solver, or by default ASTAP, then astrometry.net, then TSX Image Link
         solver_layout = QHBoxLayout()
         self.solver_label = QLabel()
         self.astap_btn = QPushButton("Set ASTAP Location…")
@@ -315,11 +316,9 @@ class MainWindow(QMainWindow):
         self.error_plot.setData([], [])
         self.latest_point_plot.setData([], [])
         
-        setup = self.astap_setup()
-        astap = AstapClient(setup) if setup.usable else None
-        logging.getLogger(__name__).info(
-            f"Plate solver: {setup.describe() if astap else 'TSX Image Link (' + setup.describe() + ')'}")
-        self.controller = AlignmentController(self.tsx_client, self.config_manager, self.math_engine, astap=astap)
+        solver, description = self.choose_solver()
+        logging.getLogger(__name__).info(f"Plate solver: {description}")
+        self.controller = AlignmentController(self.tsx_client, self.config_manager, self.math_engine, solver=solver)
         self.controller.instruction_signal.connect(self.update_instruction)
         self.controller.status_signal.connect(self.update_status)
         self.controller.graph_update_signal.connect(self.update_graph)
@@ -341,13 +340,34 @@ class MainWindow(QMainWindow):
     def astap_setup(self):
         return find_astap(self.config_manager.get("astap_path"), self.config_manager.get("astap_db_dir"))
 
+    def astrometry_setup(self):
+        return find_astrometry(self.config_manager.get("solve_field_path"),
+                               self.config_manager.get("astrometry_index_dir"))
+
+    def choose_solver(self):
+        """
+        The local solver to use, or None for TSX Image Link, and a description.
+        config "plate_solver": "auto" (default: ASTAP, then astrometry.net, then TSX),
+        "astap", "astrometry" or "tsx".
+        """
+        choice = (self.config_manager.get("plate_solver") or "auto").lower()
+        astap, astrometry = self.astap_setup(), self.astrometry_setup()
+        if choice == "tsx":
+            return None, "TSX Image Link (chosen in config.json)"
+        order = {"astap": [astap], "astrometry": [astrometry]}.get(choice, [astap, astrometry])
+        for setup in order:
+            if setup.usable:
+                client = AstapClient(setup) if setup is astap else AstrometryClient(setup)
+                return client, setup.describe()
+        return None, f"TSX Image Link. {'; '.join(setup.describe() for setup in order)}"
+
     def refresh_solver_label(self):
-        setup = self.astap_setup()
-        if setup.usable:
-            self.solver_label.setText(f"Plate solver: {setup.describe()}")
+        solver, description = self.choose_solver()
+        if solver is not None or self.config_manager.get("plate_solver") == "tsx":
+            self.solver_label.setText(f"Plate solver: {description}")
             self.solver_label.setStyleSheet("color: #2e7d32;")
         else:
-            self.solver_label.setText(f"Plate solver: TSX Image Link. {setup.describe()}; "
+            self.solver_label.setText(f"Plate solver: {description}. "
                                       f"TSX can hang on shaky frames. Install ASTAP or set its location →")
             self.solver_label.setStyleSheet("color: #e65100; font-weight: bold;")
 

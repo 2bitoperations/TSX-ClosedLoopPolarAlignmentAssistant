@@ -112,10 +112,28 @@ All files are at <https://sourceforge.net/projects/astap-program/files/>: `macOS
 ### Where the app looks
 
 - **Program:** first whatever you set with **Set ASTAP Location…**, then `astap_cli` and `astap` on your `PATH`, then `/Applications/ASTAP.app`, `~/Applications/ASTAP.app`, `/opt/astap/`, `/usr/local/bin/` and `/usr/bin/`.
-- **Database:** first whatever you set, then the program's own folder, then `/usr/local/opt/astap` (macOS), `/opt/astap` and `/usr/share/astap/data` (Linux).
+- **Database:** first whatever you set, then the program's own folder, then `/srv/astap-databases/d50` (the observatory's shared squashfs volume, which holds every ASTAP database in its own folder), then `/usr/local/opt/astap` (macOS), `/opt/astap` and `/usr/share/astap/data` (Linux).
 - **How a database is recognised:** by files named like `d50_0101.1476`.
 
 Settings are saved in `config.json` (`astap_path`, `astap_db_dir`). Clear a field in the dialog to go back to searching automatically.
+
+## Plate solving with astrometry.net
+
+The app can also solve with astrometry.net's `solve-field`, if you already have its index files (`index-4107.fits`, `index-5203-00.fits`, ...). ASTAP can't read those files, and astrometry.net can't read ASTAP's.
+
+How it searches:
+- **Never from the header.** The RA/Dec in the FITS header come from the mount, and any WCS there may be stale, so both are ignored.
+- **With a position hint (Phase 3):** one quick try within 15° of the last solve. If that fails, the app solves blind.
+- **Blind:** first within ±20% of the known scale, then with no scale at all. A wrong **Image Scale** or a binning change costs a few seconds, not the solve.
+- **Time limits:** each try has a CPU budget (5 s quick, 15 s for no scale) plus 10 s for reading indexes from a cold disk. After that, solve-field and its children are killed.
+
+1. Install the solver. The index files are separate. On Debian/Ubuntu: `sudo apt install astrometry.net`. On macOS: `brew install astrometry-net`.
+2. Point the app at the index folder if it isn't in a standard place. In `config.json`, add `"astrometry_index_dir": "/path/to/indexes"`. The app looks there first, then in `/usr/share/astrometry`, `/usr/local/astrometry/data`, `/usr/local/share/astrometry` and `/opt/homebrew/share/astrometry`. If `solve-field` isn't on your `PATH`, set `"solve_field_path"` too.
+3. Pick the indexes for your field. Quads from about 10% to 100% of the field width get used. For a 0.6° field, index-5203 to 5206 and index-4107/4108 cover it.
+
+### Choosing the solver
+
+By default, `"plate_solver": "auto"` uses ASTAP when it's usable, then astrometry.net, then TSX Image Link. To force one, set `"plate_solver"` in `config.json` to `"astap"`, `"astrometry"` or `"tsx"`. The **Plate solver** line under the toolbar shows which solver is active.
 
 ## Workflow
 1. Run the **Calibration Wizard** (optional, but required for "screw turn" metrics).

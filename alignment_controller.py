@@ -1,7 +1,6 @@
 from PyQt6.QtCore import QThread, pyqtSignal
 from astropy.io import fits
 from tsx_client import ExposureInfo, MountState, TSXClient
-from astap_client import AstapClient
 from frame_quality_engine import FrameQuality, FrameQualityEngine
 from math_engine import (MathEngine, Observation, PolarError, Site, ARCMIN_PER_RADIAN, MAX_JOG_ABS_DEC_DEG,
                          MIN_AXIS_DISTANCE_DEG, POOR_GEOMETRY_CONDITION)
@@ -52,15 +51,16 @@ class AlignmentController(QThread):
 
     def __init__(self, tsx_client: TSXClient, config_manager, math_engine: MathEngine,
                  frame_quality_engine: Optional[FrameQualityEngine] = None,
-                 astap: Optional[AstapClient] = None):
+                 solver=None):
         super().__init__()
         self.tsx = tsx_client
         self.config = config_manager
         self.math_engine = math_engine
         self.frame_quality_engine = frame_quality_engine or FrameQualityEngine()
-        # When set, frames are solved here with ASTAP, which can be killed,
-        # instead of with TSX's Image Link, which can't.
-        self.astap = astap
+        # When set, frames are solved on this computer (AstapClient or
+        # AstrometryClient), which can be killed, instead of with TSX's Image
+        # Link, which can't.
+        self.solver = solver
         self.last_solution: Optional[dict] = None
 
         self.running = False
@@ -179,7 +179,7 @@ class AlignmentController(QThread):
 
     def _solve(self, fits_path: str, local_path: str) -> Optional[dict]:
         scale_hint = self.config.get("image_scale", None)
-        if self.astap is None:
+        if self.solver is None:
             return self.tsx.plate_solve(fits_path, scale_hint=scale_hint)
 
         if self.last_solution is not None:
@@ -190,11 +190,12 @@ class AlignmentController(QThread):
         # from the mount and can be 10° off when it isn't synced.
         if self.phase == 3 and self.last_solution is not None:
             hint = (self.last_solution["ra"] * 15.0, self.last_solution["dec"])
-            result = self.astap.plate_solve(local_path, position_hint=hint, fov_deg=fov_deg)
+            result = self.solver.plate_solve(local_path, scale_hint=scale_hint, position_hint=hint,
+                                             fov_deg=fov_deg)
             if result:
                 return result
-            logger.warning("ASTAP found nothing near the last position; trying a blind solve.")
-        return self.astap.plate_solve(local_path, fov_deg=fov_deg)
+            logger.warning("Nothing found near the last position; trying a blind solve.")
+        return self.solver.plate_solve(local_path, scale_hint=scale_hint, fov_deg=fov_deg)
 
     def _fov_deg(self, local_path: str, scale_arcsec: Optional[float]) -> Optional[float]:
         """ASTAP's -fov is the image height in degrees."""

@@ -28,7 +28,7 @@ class AstapDialog(QDialog):
         grid.addWidget(exe_btn, 0, 2)
 
         self.db_edit = QLineEdit(self.config.get("astap_db_dir") or "")
-        self.db_edit.setPlaceholderText("auto: /usr/local/opt/astap, /opt/astap, /usr/share/astap/data")
+        self.db_edit.setPlaceholderText("auto: /srv/astap-databases/d50, /usr/local/opt/astap, /opt/astap, /usr/share/astap/data")
         db_btn = QPushButton("Browse…")
         db_btn.clicked.connect(self._browse_database)
         grid.addWidget(QLabel("Star database folder:"), 1, 0)

@@ -426,7 +426,7 @@ def test_scale_hint_reaches_the_solver(clock):
     assert mount.solve_hints == [4.74]
 
 
-class RecordingAstap:
+class RecordingSolver:
     """Solves like the simulated mount, recording each call's hint."""
 
     def __init__(self, mount, fail_hinted=False):
@@ -434,33 +434,33 @@ class RecordingAstap:
         self.calls = []
         self.fail_hinted = fail_hinted
 
-    def plate_solve(self, path, position_hint=None, fov_deg=None):
+    def plate_solve(self, path, scale_hint=None, position_hint=None, fov_deg=None):
         self.calls.append(position_hint)
         if position_hint is not None and self.fail_hinted:
             return None
         return self.mount.plate_solve(path)
 
 
-def test_astap_replaces_tsx_and_is_hinted_only_in_phase_3(clock):
+def test_local_solver_replaces_tsx_and_is_hinted_only_in_phase_3(clock):
     mount = SimulatedMount(clock, axis_with_error(20.0, -15.0), 90.0, 60.0)
     controller = make_controller(mount, image_scale=4.74)
-    controller.astap = RecordingAstap(mount)
+    controller.solver = RecordingSolver(mount)
     assert controller._run_phase_1() and controller._run_phase_2()
-    assert len(controller.astap.calls) == 4  # Pre-flight and three sweep points
+    assert len(controller.solver.calls) == 4  # Pre-flight and three sweep points
     assert 4.74 not in mount.solve_hints  # TSX's solver, which gets the scale hint, was never used
-    assert all(hint is None for hint in controller.astap.calls)  # Phase 1 solves blind
+    assert all(hint is None for hint in controller.solver.calls)  # Phase 1 solves blind
 
     controller.phase = 3
     assert controller._capture_and_solve(attempt_limit=1) is not None
-    hint = controller.astap.calls[-1]
+    hint = controller.solver.calls[-1]
     last = controller.measurements[-1].observation
     assert hint == pytest.approx((last.ra_j2000_deg, last.dec_j2000_deg), abs=1e-6)
 
 
-def test_astap_falls_back_to_blind_when_hint_misses(clock):
+def test_local_solver_falls_back_to_blind_when_hint_misses(clock):
     mount = SimulatedMount(clock, axis_with_error(20.0, -15.0), 90.0, 60.0)
     controller = fit(mount)
-    controller.astap = RecordingAstap(mount, fail_hinted=True)
+    controller.solver = RecordingSolver(mount, fail_hinted=True)
     controller.phase = 3
     assert controller._capture_and_solve(attempt_limit=1) is not None
-    assert controller.astap.calls[0] is not None and controller.astap.calls[1] is None
+    assert controller.solver.calls[0] is not None and controller.solver.calls[1] is None
